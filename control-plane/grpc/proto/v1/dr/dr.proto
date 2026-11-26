@@ -55,7 +55,8 @@ message S3Keys {
 // A message rather than a bare string so that what identifies a credential can grow -
 // a scope, a provider - without the variant changing shape.
 message NamedCredentials {
-  // The name the agent resolves against its own environment.
+  // A secret under the agent's credentials directory, holding `accessKey` and
+  // `secretKey` (both or neither) and, optionally, the store's CA as `ca.crt`.
   string name = 1;
 }
 
