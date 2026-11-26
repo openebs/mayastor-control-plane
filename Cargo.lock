@@ -1373,6 +1373,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "object_store",
+ "rcgen",
  "rustls",
  "rustls-native-certs",
  "serde",

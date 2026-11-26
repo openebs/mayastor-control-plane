@@ -10,7 +10,7 @@ use object_store::{
 use std::sync::Arc;
 
 /// Where the bucket is and who this cluster is to it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct S3Config {
     /// Endpoint of the s3 api, scheme included.
     pub endpoint: String,
@@ -23,6 +23,24 @@ pub struct S3Config {
     /// `AWS_*` variables, a web identity, an instance role - which is the one way to a
     /// credential that refreshes.
     pub keys: Option<S3Keys>,
+    /// The certificates of the CAs the store's own certificate is signed by, PEM, for a
+    /// store whose CA is not one the system trusts - a private one, on premises. Trusted
+    /// in addition to the system's, for this store alone.
+    pub ca: Option<String>,
+}
+
+impl std::fmt::Debug for S3Config {
+    /// Whether there is a CA rather than the PEM itself, which is kilobytes of noise in
+    /// whatever span the config is in.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("keys", &self.keys)
+            .field("ca", &self.ca.is_some())
+            .finish()
+    }
 }
 
 /// A static credential.
@@ -161,7 +179,7 @@ impl Store {
                 .with_secret_access_key(&keys.secret_access_key),
             None => AmazonS3Builder::from_env(),
         };
-        let connector = crate::http::Connector::new();
+        let connector = crate::http::Connector::new(config.ca.as_deref()).map_err(ca_error)?;
         let s3 = builder
             .with_http_connector(connector.clone())
             .with_bucket_name(&config.bucket)
@@ -287,6 +305,13 @@ impl DrStore for Store {
     /// what establishes that this one does not, before a relationship relies on it.
     async fn delete_if_match(&self, key: &str, etag: &str) -> Result<()> {
         self.conditional.delete(key, etag).await
+    }
+}
+
+/// A store's CA that cannot be trusted as given.
+fn ca_error(reason: String) -> Error {
+    Error::Config {
+        reason: format!("the store's CA: {reason}"),
     }
 }
 
@@ -448,9 +473,38 @@ mod tests {
                 access_key_id: "access".to_string(),
                 secret_access_key: "hunter2".to_string(),
             }),
+            ca: None,
         };
         let logged = format!("{config:?}");
         assert!(logged.contains("access"), "{logged}");
         assert!(!logged.contains("hunter2"), "{logged}");
+    }
+
+    fn config(ca: &str) -> S3Config {
+        S3Config {
+            endpoint: "https://store:9000".to_string(),
+            region: "us-east-1".to_string(),
+            bucket: "dr".to_string(),
+            keys: None,
+            ca: Some(ca.to_string()),
+        }
+    }
+
+    /// A private CA is taken, for object_store's requests and the conditional delete
+    /// alike: they are one client.
+    #[test]
+    fn a_ca_is_taken() {
+        let ca = rcgen::generate_simple_self_signed(vec!["store".to_string()]).unwrap();
+        Store::s3(&config(&ca.cert.pem())).unwrap();
+    }
+
+    /// A CA that cannot be read is refused when the store is opened, not when it is
+    /// first reached.
+    #[test]
+    fn an_unreadable_ca_is_refused() {
+        for ca in ["", "not a certificate"] {
+            let error = Store::s3(&config(ca)).unwrap_err();
+            assert!(matches!(error, Error::Config { .. }), "{error}");
+        }
     }
 }

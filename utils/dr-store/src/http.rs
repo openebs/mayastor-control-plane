@@ -23,6 +23,7 @@ use object_store::client::{
     ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
     HttpRequestBody, HttpResponse, HttpResponseBody, HttpService,
 };
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use std::{sync::Arc, time::Duration};
 
 /// How long a connection takes to be made, before it is given up and retried.
@@ -38,17 +39,31 @@ pub(crate) struct Connector {
 }
 
 impl Connector {
-    /// Verifying a store against the system's roots. Having none is not an error here:
-    /// a plain http store needs none, and an https one is refused when it is reached,
-    /// with the reason.
-    pub(crate) fn new() -> Self {
+    /// Verifying a store against the system's roots, and `ca` - PEM, the CA of a store
+    /// the system does not trust - besides.
+    ///
+    /// Having no system roots is not an error: a plain http store needs none, and an https
+    /// one is refused when it is reached, with the reason. A `ca` that holds no certificate,
+    /// or one that cannot be read, is.
+    pub(crate) fn new(ca: Option<&str>) -> Result<Self, String> {
         let mut roots = rustls::RootCertStore::empty();
         let native = rustls_native_certs::load_native_certs();
         for error in &native.errors {
             tracing::warn!(%error, "Could not load a system trust root");
         }
         roots.add_parsable_certificates(native.certs);
-        Self::with_roots(roots)
+        if let Some(ca) = ca {
+            let certificates = CertificateDer::pem_slice_iter(ca.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            if certificates.is_empty() {
+                return Err("it holds no PEM certificate".to_string());
+            }
+            for certificate in certificates {
+                roots.add(certificate).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(Self::with_roots(roots))
     }
 
     fn with_roots(roots: rustls::RootCertStore) -> Self {
