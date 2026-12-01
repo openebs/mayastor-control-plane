@@ -104,9 +104,10 @@ pub struct CreateDrPairArgs {
     /// Secret access key, carried by the pair. Used with `--s3-access-key`.
     #[clap(long, requires = "s3_access_key", conflicts_with = "s3_credentials")]
     pub(crate) s3_secret_key: Option<String>,
-    /// Name of credentials the agent resolves against its own environment, rather than
-    /// carrying them here. This is what lets one cluster hold relationships over several
-    /// stores without any of their secrets being stored.
+    /// Name of credentials the agent has mounted, rather than carrying them here: a secret
+    /// under its credentials directory, holding `accessKey` and `secretKey` and, for a
+    /// store whose CA the system does not trust, `ca.crt`. This is what lets one cluster
+    /// hold relationships over several stores without any of their secrets being stored.
     #[clap(long)]
     pub(crate) s3_credentials: Option<String>,
 }
