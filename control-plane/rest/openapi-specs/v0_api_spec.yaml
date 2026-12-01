@@ -1255,6 +1255,33 @@ paths:
           $ref: '#/components/responses/ServerError'
       security:
         - JWT: [ ]
+  '/pools/drain':
+    get:
+      tags:
+        - Pools
+      operationId: get_drain_pools
+      parameters:
+        - in: query
+          name: pool_id
+          description: Only return the drain of this pool. When absent, the drains of all pools are returned.
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PoolDrainStateExt'
+        '4XX':
+          $ref: '#/components/responses/ClientError'
+        '5XX':
+          $ref: '#/components/responses/ServerError'
+      security:
+        - JWT: [ ]
   '/pools/{pool_id}':
     get:
       tags:
@@ -1689,29 +1716,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Pool'
-        '4XX':
-          $ref: '#/components/responses/ClientError'
-        '5XX':
-          $ref: '#/components/responses/ServerError'
-      security:
-        - JWT: [ ]
-    get:
-      tags:
-        - Pools
-      operationId: get_pool_drain
-      parameters:
-        - in: path
-          name: pool_id
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PoolDrainStateExt'
         '4XX':
           $ref: '#/components/responses/ClientError'
         '5XX':
@@ -6360,6 +6364,9 @@ components:
         Progress of a pool drain.
       type: object
       properties:
+        id:
+          description: Id of the pool being drained.
+          type: string
         phase:
           $ref: '#/components/schemas/PoolDrainPhase'
         reason:
@@ -6382,6 +6389,7 @@ components:
           items:
             $ref: '#/components/schemas/ReplicaMoveConfig'
       required:
+        - id
         - phase
         - movingReplicas
     ReplicaMoveConfig:

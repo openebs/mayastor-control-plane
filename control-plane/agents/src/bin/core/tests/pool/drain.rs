@@ -166,9 +166,10 @@ async fn drain_state(cluster: &Cluster, pool: &str) -> Option<models::PoolDrainS
     cluster
         .rest_v00()
         .pools_api()
-        .get_pool_drain(pool)
+        .get_drain_pools(Some(pool))
         .await
         .ok()
+        .and_then(|drains| drains.into_iter().next())
 }
 
 /// Whether the pool still carries a drain spec.
