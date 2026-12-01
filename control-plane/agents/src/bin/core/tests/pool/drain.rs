@@ -166,7 +166,7 @@ async fn drain_state(cluster: &Cluster, pool: &str) -> Option<models::PoolDrainS
     cluster
         .rest_v00()
         .pools_api()
-        .get_pool_drain(pool)
+        .get_drain_pool(pool)
         .await
         .ok()
 }

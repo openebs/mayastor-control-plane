@@ -176,6 +176,7 @@ impl ExecuteOperation for GetResources {
                 GetDrainArgs::Pool { id: pool_id } => {
                     drain::PoolDrain::get(pool_id, &cli_args.output).await
                 }
+                GetDrainArgs::Pools => drain::PoolDrains::list(&cli_args.output).await,
             },
             GetResources::Smart(get_smart_resource) => match get_smart_resource {
                 GetSmartArgs::Pools(args) => pool::PoolsSmart::list(args, &cli_args.output).await,

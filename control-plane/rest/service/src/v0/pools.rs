@@ -310,7 +310,17 @@ impl apis::actix_server::Pools for RestApi {
         Ok(pool.into())
     }
 
-    async fn get_pool_drain(
+    async fn get_drain_pools() -> Result<Vec<models::PoolDrainStateExt>, RestError<RestJsonError>> {
+        let pools = client().get(Filter::None, None).await?;
+        Ok(pools
+            .into_inner()
+            .into_iter()
+            .filter(|p| p.config.as_ref().is_some_and(|c| c.drain_state_exist()))
+            .map(models::PoolDrainStateExt::try_from)
+            .collect::<Result<_, _>>()?)
+    }
+
+    async fn get_drain_pool(
         Path(pool_id): Path<String>,
     ) -> Result<models::PoolDrainStateExt, RestError<RestJsonError>> {
         let pool = pool(
