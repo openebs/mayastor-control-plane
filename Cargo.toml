@@ -52,7 +52,9 @@ pstor = { path = "./utils/pstor" }
 shutdown = { path = "./utils/shutdown" }
 weighted-scoring = { path = "./utils/weighted-scoring" }
 dr-store = { path = "./utils/dr-store" }
-object_store = { version = "0.14.2", features = ["aws"] }
+# The s3 backend without its reqwest client, whose TLS stack is its own: dr-store gives
+# it a hyper one.
+object_store = { version = "0.14.2", features = ["aws-base", "aws-lc-rs"] }
 deployer-cluster = { path = "./utils/deployer-cluster" }
 platform = { path = "./utils/dependencies/platform" }
 events-api = { path = "./utils/dependencies/apis/events" }
