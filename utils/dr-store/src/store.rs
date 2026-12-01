@@ -161,7 +161,9 @@ impl Store {
                 .with_secret_access_key(&keys.secret_access_key),
             None => AmazonS3Builder::from_env(),
         };
+        let connector = crate::http::Connector::new();
         let s3 = builder
+            .with_http_connector(connector.clone())
             .with_bucket_name(&config.bucket)
             .with_endpoint(&config.endpoint)
             .with_region(&config.region)
@@ -174,7 +176,7 @@ impl Store {
             .map_err(|error| Error::Config {
                 reason: error.to_string(),
             })?;
-        let conditional = Conditional::signed(config, &s3);
+        let conditional = Conditional::signed(config, &s3, &connector);
         Ok(Self {
             inner: Arc::new(s3),
             conditional,
@@ -327,11 +329,11 @@ struct Signed {
 }
 
 impl Conditional {
-    fn signed(config: &S3Config, s3: &AmazonS3) -> Self {
+    fn signed(config: &S3Config, s3: &AmazonS3, connector: &crate::http::Connector) -> Self {
         let endpoint = config.endpoint.trim_end_matches('/');
         let bucket = &config.bucket;
         Self::Signed(Box::new(Signed {
-            client: HttpClient::new(reqwest::Client::new()),
+            client: connector.client(),
             credentials: s3.credentials().clone(),
             region: config.region.clone(),
             base: format!("{endpoint}/{bucket}"),

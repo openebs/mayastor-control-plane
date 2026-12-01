@@ -24,7 +24,15 @@ object_store = { workspace = true }
 # For the one verb object_store has no form of: a conditional delete, signed with its
 # own authorizer.
 http = { workspace = true }
-reqwest = { workspace = true }
+# The http client object_store reaches the bucket through, in place of its reqwest: the
+# same stack as the REST api's client, on the crypto provider the fips crate selects.
+fips = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-rustls = { workspace = true, features = ["http1", "http2", "tls12"] }
+http-body-util = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 
 [dev-dependencies]
 # The object store the integration test runs against, started by the deployer so that

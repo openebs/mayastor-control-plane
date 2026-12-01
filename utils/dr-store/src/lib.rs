@@ -21,6 +21,7 @@
 mod checksum;
 mod cluster;
 mod error;
+mod http;
 mod layout;
 mod side;
 mod store;
