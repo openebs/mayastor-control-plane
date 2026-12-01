@@ -5,7 +5,10 @@ use dr_store::{
     ClusterConfig, ClusterState, Clusters, DrConfig, HashAlgorithm, Prefix, Role, S3Config, S3Keys,
     Side, Sides, Store, UploadFormat, VERSION,
 };
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use stor_port::types::v0::{
     store::dr::{DrClusterPairSpec, DrVolumeSpec},
     transport::{DrRole, DrS3Credentials, DrTransport},
@@ -14,13 +17,6 @@ use stor_port::types::v0::{
 /// The region a signature is scoped to when the pair names none. Stores that do not
 /// shard by region still require one, and this is the one they default to.
 const DEFAULT_REGION: &str = "us-east-1";
-
-/// How long a request answers within, all of the store's own retries included.
-///
-/// The store retries for minutes before it gives up, which is right for a cycle and
-/// wrong for a request somebody is waiting on: a store that cannot be reached should be
-/// an answer, not a hang.
-const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// In a named credential's directory: the access key id.
 pub(crate) const ACCESS_KEY: &str = "accessKey";
@@ -95,6 +91,33 @@ impl Named {
     }
 }
 
+/// How this agent opens a pair's store.
+pub(crate) struct Buckets {
+    /// Where named credentials are mounted, one directory per name.
+    credentials: Option<PathBuf>,
+    /// How long a request to the store answers within, all of the store's own retries
+    /// included.
+    ///
+    /// The store retries for minutes before it gives up, which is right for a cycle and
+    /// wrong for a request somebody is waiting on: a store that cannot be reached should
+    /// be an answer, not a hang.
+    timeout: Duration,
+}
+
+impl Buckets {
+    pub(crate) fn new(credentials: Option<PathBuf>, timeout: Duration) -> Self {
+        Self {
+            credentials,
+            timeout,
+        }
+    }
+
+    /// The store `pair` names.
+    pub(crate) fn open(&self, pair: &DrClusterPairSpec) -> Result<Bucket, SvcError> {
+        Bucket::open(pair, self.credentials.as_deref(), self.timeout)
+    }
+}
+
 /// A pair's store, and where its keys start.
 ///
 /// Opened per request rather than held: it is a client, not a connection, so building
@@ -104,13 +127,15 @@ pub(crate) struct Bucket {
     pair: String,
     store: Store,
     prefix: Prefix,
+    timeout: Duration,
 }
 
 impl Bucket {
     /// The store `pair` names, with its named credentials found under `credentials`.
-    pub(crate) fn open(
+    fn open(
         pair: &DrClusterPairSpec,
         credentials: Option<&Path>,
+        timeout: Duration,
     ) -> Result<Self, SvcError> {
         let DrTransport::S3(s3) = &pair.transport;
         let (keys, ca) = match &s3.credentials {
@@ -142,6 +167,7 @@ impl Bucket {
             pair: pair.id.to_string(),
             store,
             prefix: Prefix::new(s3.prefix.as_deref().unwrap_or_default()),
+            timeout,
         })
     }
 
@@ -202,12 +228,12 @@ impl Bucket {
         &self,
         op: impl std::future::Future<Output = dr_store::Result<T>>,
     ) -> Result<T, SvcError> {
-        match tokio::time::timeout(TIMEOUT, op).await {
+        match tokio::time::timeout(self.timeout, op).await {
             Ok(result) => result.map_err(|error| store_error(&self.pair, error)),
             Err(_) => Err(SvcError::DrStore {
                 pair: self.pair.clone(),
                 transient: true,
-                error: format!("no answer within {TIMEOUT:?}"),
+                error: format!("no answer within {:?}", self.timeout),
             }),
         }
     }

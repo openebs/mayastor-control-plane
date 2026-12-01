@@ -3,6 +3,7 @@ mod service;
 mod store;
 
 use agents::Service;
+use bucket::Buckets;
 use clap::Parser;
 use grpc::{client::CoreClient, operations::dr::server::DrServer};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -53,6 +54,11 @@ struct Cli {
     /// not trust. Without it, a pair that names its credentials is refused.
     #[clap(long)]
     s3_credentials_dir: Option<PathBuf>,
+
+    /// How long a request to a pair's store answers within, the store's own retries
+    /// included.
+    #[clap(long, default_value = "30s")]
+    s3_timeout: humantime::Duration,
 
     /// Sends opentelemetry spans to the Jaeger endpoint agent.
     #[clap(long, short)]
@@ -134,7 +140,7 @@ async fn main() -> anyhow::Result<()> {
         &cli.store,
         cli.store_timeout.into(),
         core,
-        cli.s3_credentials_dir.clone(),
+        Buckets::new(cli.s3_credentials_dir.clone(), cli.s3_timeout.into()),
     )
     .await?;
     let service = Service::builder().with_service(DrServer::new(Arc::new(dr)).into_grpc_server());
