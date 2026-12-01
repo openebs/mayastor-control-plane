@@ -14,6 +14,10 @@ const TEST_LABEL_PREFIX: &str = "io.composer.test";
 /// $prefix.name = $name
 const DEFAULT_CLUSTER_LABEL: &str = ".cluster";
 
+/// How long a start with `--dr` and no `--wait-timeout` waits for the cluster. `--dr`'s
+/// help names it.
+pub const DR_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Parser)]
 #[clap(about = "Stop and delete all components")]
 pub struct StopOptions {
@@ -99,6 +103,9 @@ pub struct StartOptions {
     ///
     /// A relationship is mediated entirely by the store, so the agent without one is a
     /// cluster that cannot do anything.
+    ///
+    /// Implies `--wait-timeout 5s` when none is given: the store's bucket is created by
+    /// waiting on the store, so a start that does not wait leaves it without one.
     #[clap(long)]
     pub dr: bool,
 
@@ -903,9 +910,13 @@ impl StartOptions {
 
         let composer = ComposeTestNt::new(compose_builder).await?;
 
-        match self.wait_timeout {
+        let wait_timeout = self
+            .wait_timeout
+            .map(Into::into)
+            .or_else(|| self.dr.then_some(DR_WAIT_TIMEOUT));
+        match wait_timeout {
             Some(timeout) => {
-                components.start_wait(&composer, timeout.into()).await?;
+                components.start_wait(&composer, timeout).await?;
             }
             None => {
                 components.start(&composer).await?;
