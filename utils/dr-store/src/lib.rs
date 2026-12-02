@@ -15,6 +15,9 @@
 //! its [`ClusterState`] - which are the only channel between the two clusters - and
 //! [`Clusters`] what a cluster says about itself when it is paired, its
 //! [`ClusterConfig`].
+//!
+//! [`Points`] publishes and reads a side's recovery points, each a [`DrPit`]: a json
+//! header, and the chunks its cycle changed as packed records.
 
 #![deny(missing_docs)]
 
@@ -23,6 +26,7 @@ mod cluster;
 mod error;
 mod http;
 mod layout;
+mod point;
 mod side;
 mod store;
 
@@ -30,6 +34,7 @@ pub use checksum::{Checksum, ChecksumError};
 pub use cluster::{ClusterConfig, Clusters};
 pub use error::{Error, Operation, Result};
 pub use layout::{Layout, Prefix};
+pub use point::{pack, unpack, DrPit, ListForm, PointError, Points};
 pub use side::{
     ChunkRef, ClusterState, DrConfig, HashAlgorithm, PitId, Role, Side, Sides, UploadFormat,
     VERSION,
