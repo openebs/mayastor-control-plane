@@ -6,8 +6,9 @@
 
 use bytes::Bytes;
 use dr_store::{
-    Checksum, ClusterConfig, ClusterState, Clusters, DrConfig, DrStore, Error, HashAlgorithm,
-    Layout, Prefix, Role, Side, Sides, UploadFormat, VERSION,
+    Checksum, ChunkRef, ClusterConfig, ClusterState, Clusters, DrConfig, DrPit, DrStore, Error,
+    HashAlgorithm, Layout, ListForm, PitId, Points, Prefix, Role, Side, Sides, UploadFormat,
+    VERSION,
 };
 
 /// A checksum to address a chunk by. Not of real content - what matters is that it is
@@ -39,6 +40,7 @@ pub async fn suite(store: &dyn DrStore) {
     conditional_delete(store).await;
     sides(store).await;
     clusters(store).await;
+    points(store).await;
 }
 
 pub async fn verbs(store: &dyn DrStore) {
@@ -312,4 +314,76 @@ pub async fn clusters(store: &dyn DrStore) {
         .delete(&prefix.cluster_cfg("east", "uid-1"))
         .await
         .unwrap();
+}
+
+/// A side's points: published under its subtree, read back in either form, and refused
+/// when what is under a key is not that point.
+pub async fn points(store: &dyn DrStore) {
+    let layout = &layout();
+    let east = Side::new("east", "uid-1");
+    let hash = HashAlgorithm::Blake3;
+    let mut point = DrPit::new(
+        PitId {
+            writer: "east".into(),
+            seq: 3,
+        },
+        "a1b2c3d4-0000-4000-8000-000000000001".parse().unwrap(),
+        0,
+        64 << 20,
+        4 << 20,
+        "a1b2c3d4-0000-4000-8000-000000000002".parse().unwrap(),
+        "a1b2c3d4-0000-4000-8000-000000000003".parse().unwrap(),
+    );
+    point.allocated = 4 << 20;
+    point.changed = vec![ChunkRef {
+        offset: 8 << 20,
+        checksum: checksum(),
+    }];
+
+    assert_eq!(store.get_point(layout, &east, 3, hash).await.unwrap(), None);
+    for form in [ListForm::Packed, ListForm::Json] {
+        store
+            .put_point(layout, &east, &point, hash, form)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_point(layout, &east, 3, hash).await.unwrap(),
+            Some(point.clone()),
+            "{form:?}"
+        );
+    }
+    // Under its sequence's key, which lists in order.
+    assert!(store
+        .get_opt(&layout.point("east", "uid-1", 3))
+        .await
+        .unwrap()
+        .is_some());
+
+    // Only under its own writer's subtree.
+    let west = Side::new("west", "uid-1");
+    let error = store
+        .put_point(layout, &west, &point, hash, ListForm::Packed)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Config { .. }), "{error}");
+
+    // A point filed under another sequence's key, or that is not a point, is malformed
+    // rather than absent.
+    let data = point.encode(hash, ListForm::Packed).unwrap();
+    store
+        .put(&layout.point("east", "uid-1", 4), data)
+        .await
+        .unwrap();
+    store
+        .put(&layout.point("east", "uid-1", 5), bytes("{}"))
+        .await
+        .unwrap();
+    for seq in [4, 5] {
+        let error = store.get_point(layout, &east, seq, hash).await.unwrap_err();
+        assert!(matches!(error, Error::Malformed { .. }), "{seq}: {error}");
+    }
+
+    for entry in store.list(layout.root()).await.unwrap() {
+        store.delete(entry.location.as_ref()).await.unwrap();
+    }
 }
