@@ -17,7 +17,8 @@
 //! [`ClusterConfig`].
 //!
 //! [`Points`] publishes and reads a side's recovery points, each a [`DrPit`]: a json
-//! header, and the chunks its cycle changed as packed records.
+//! header, and the chunks its cycle changed as packed records - and, under `SyntheticFull`,
+//! its `full`, the chunks it carried from the point before.
 
 #![deny(missing_docs)]
 
@@ -34,7 +35,7 @@ pub use checksum::{Checksum, ChecksumError};
 pub use cluster::{ClusterConfig, Clusters};
 pub use error::{Error, Operation, Result};
 pub use layout::{Layout, Prefix};
-pub use point::{pack, unpack, DrPit, ListForm, PointError, Points};
+pub use point::{pack, unpack, DrPit, DrPitFull, ListForm, PointError, Points};
 pub use side::{
     ChunkRef, ClusterState, DrConfig, HashAlgorithm, PitId, Role, Side, Sides, UploadFormat,
     VERSION,

@@ -6,8 +6,8 @@
 
 use bytes::Bytes;
 use dr_store::{
-    Checksum, ChunkRef, ClusterConfig, ClusterState, Clusters, DrConfig, DrPit, DrStore, Error,
-    HashAlgorithm, Layout, ListForm, PitId, Points, Prefix, Role, Side, Sides, UploadFormat,
+    Checksum, ChunkRef, ClusterConfig, ClusterState, Clusters, DrConfig, DrPit, DrPitFull, DrStore,
+    Error, HashAlgorithm, Layout, ListForm, PitId, Points, Prefix, Role, Side, Sides, UploadFormat,
     VERSION,
 };
 
@@ -343,7 +343,7 @@ pub async fn points(store: &dyn DrStore) {
     assert_eq!(store.get_point(layout, &east, 3, hash).await.unwrap(), None);
     for form in [ListForm::Packed, ListForm::Json] {
         store
-            .put_point(layout, &east, &point, hash, form)
+            .put_point(layout, &east, &point, &DrPitFull::default(), hash, form)
             .await
             .unwrap();
         assert_eq!(
@@ -362,10 +362,81 @@ pub async fn points(store: &dyn DrStore) {
     // Only under its own writer's subtree.
     let west = Side::new("west", "uid-1");
     let error = store
-        .put_point(layout, &west, &point, hash, ListForm::Packed)
+        .put_point(
+            layout,
+            &west,
+            &point,
+            &DrPitFull::default(),
+            hash,
+            ListForm::Packed,
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Config { .. }), "{error}");
+
+    // An incremental point has no full, and its layout is what it changed.
+    assert!(store
+        .get_opt(&layout.full("east", "uid-1", 3))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.get_layout(layout, &east, 3, hash).await.unwrap(),
+        Some(point.changed.clone())
+    );
+
+    // A synthetic full one writes its full beside it, and reads back whole.
+    let carried = ChunkRef {
+        offset: 0,
+        checksum: checksum(),
+    };
+    let full = DrPitFull::from(vec![carried.clone()]);
+    let mut synthetic = point.clone();
+    synthetic.id.seq = 6;
+    synthetic.carried = 1;
+    for form in [ListForm::Packed, ListForm::Json] {
+        store
+            .put_point(layout, &east, &synthetic, &full, hash, form)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_layout(layout, &east, 6, hash).await.unwrap(),
+            Some(vec![carried.clone(), point.changed[0].clone()]),
+            "{form:?}"
+        );
+    }
+    // One whose count does not match what it carries is refused before anything is
+    // written.
+    let mut miscounted = synthetic.clone();
+    miscounted.id.seq = 7;
+    let error = store
+        .put_point(
+            layout,
+            &east,
+            &miscounted,
+            &DrPitFull::default(),
+            hash,
+            ListForm::Packed,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Config { .. }), "{error}");
+    assert!(store
+        .get_point(layout, &east, 7, hash)
+        .await
+        .unwrap()
+        .is_none());
+    // A point whose full is gone is malformed, never a layout missing those chunks.
+    store
+        .delete(&layout.full("east", "uid-1", 6))
+        .await
+        .unwrap();
+    let error = store.get_layout(layout, &east, 6, hash).await.unwrap_err();
+    assert!(matches!(error, Error::Malformed { .. }), "{error}");
+    assert_eq!(
+        store.get_layout(layout, &east, 9, hash).await.unwrap(),
+        None
+    );
 
     // A point filed under another sequence's key, or that is not a point, is malformed
     // rather than absent.
