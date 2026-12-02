@@ -18,8 +18,15 @@
 //! missing most of the volume, and a writer that could write what its reader refuses
 //! would find out a cycle too late.
 //!
-//! The point carries what its cycle changed and nothing else. The `full` half, the chunks
-//! carried from the point before, comes with `SyntheticFull`.
+//! Under `SyntheticFull` a point also has a second object, `pits/<seq>/full`: every chunk
+//! of the point before that its cycle did not change. The two are disjoint and their
+//! union is the whole layout. `full` is a separate object so that a destination one point
+//! behind, which needs only `changed`, never fetches it. It holds the packed records raw,
+//! with no header and no base64, or a JSON array in the readable form, which starts with
+//! `[` where a packed list starts with a zero byte. The point's `carried` is how many
+//! records it holds: `full` is written before the point and never when `carried` is zero,
+//! so an `IncrementalOnly` point has none, and one that is absent while `carried` is not,
+//! or that holds another count, is an error rather than an empty list.
 
 use crate::{
     error::{Error, Result},
@@ -51,7 +58,7 @@ pub struct DrPit {
     pub chunk_size: u64,
     /// Bytes this point's chunks cover, as against `volume_size`.
     pub allocated: u64,
-    /// How many chunks the `full` half holds. Zero until there is one.
+    /// How many chunks its `full` holds: zero when it has none, as under `IncrementalOnly`.
     pub carried: u64,
     /// The volume snapshot this point was taken from.
     pub snapshot: Uuid,
@@ -103,6 +110,12 @@ pub enum PointError {
     Bounds { offset: u64, volume_size: u64 },
     #[snafu(display("a chunk size of zero"))]
     ChunkSize,
+    #[snafu(display("the point says it carried {carried} chunks and full holds {full}"))]
+    Carried { carried: u64, full: usize },
+    #[snafu(display("the chunk at offset {offset} is both changed and carried"))]
+    Overlap { offset: u64 },
+    #[snafu(display("full is not a chunk list: {reason}"))]
+    Full { reason: String },
 }
 
 impl HashAlgorithm {
@@ -188,13 +201,53 @@ impl DrPit {
         Ok(header)
     }
 
-    /// That the list is what a reader accepts: right width, ascending, aligned, inside.
+    /// That the point is what a reader accepts: a chunk size, and `changed` in shape.
     fn check(&self, hash: HashAlgorithm) -> Result<(), PointError> {
         if self.chunk_size == 0 {
             return ChunkSizeSnafu.fail();
         }
+        self.check_list(&self.changed, hash)
+    }
+
+    /// The whole layout: `changed` and `full` merged by offset. Refused if they name the
+    /// same offset, which would leave a restore two answers for one chunk.
+    pub fn layout(&self, full: &DrPitFull) -> Result<Vec<ChunkRef>, PointError> {
+        let mut layout = Vec::with_capacity(self.changed.len() + full.len());
+        let (mut changed, mut carried) = (self.changed.iter().peekable(), full.0.iter().peekable());
+        loop {
+            let next = match (changed.peek(), carried.peek()) {
+                (Some(a), Some(b)) if a.offset == b.offset => {
+                    return OverlapSnafu { offset: a.offset }.fail()
+                }
+                (Some(a), Some(b)) if a.offset < b.offset => changed.next(),
+                (_, Some(_)) => carried.next(),
+                (Some(_), None) => changed.next(),
+                (None, None) => break,
+            };
+            layout.extend(next.cloned());
+        }
+        Ok(layout)
+    }
+
+    /// `carried` as this point's `full`: the count it claims, and in shape for it.
+    fn check_full(&self, carried: &[ChunkRef], hash: HashAlgorithm) -> Result<(), PointError> {
+        if self.carried != carried.len() as u64 {
+            return CarriedSnafu {
+                carried: self.carried,
+                full: carried.len(),
+            }
+            .fail();
+        }
+        if self.chunk_size == 0 {
+            return ChunkSizeSnafu.fail();
+        }
+        self.check_list(carried, hash)
+    }
+
+    /// One list: right width, ascending, aligned, inside.
+    fn check_list(&self, list: &[ChunkRef], hash: HashAlgorithm) -> Result<(), PointError> {
         let mut previous = None;
-        for ChunkRef { offset, checksum } in &self.changed {
+        for ChunkRef { offset, checksum } in list {
             let offset = *offset;
             let got = checksum.digest().len();
             if got != hash.width() {
@@ -225,6 +278,86 @@ impl DrPit {
             previous = Some(offset);
         }
         Ok(())
+    }
+}
+
+/// `sides/<side>/<cluster-uid>/pits/<seq>/full`: what a `SyntheticFull` point carried
+/// from the point before, ascending by offset.
+///
+/// It has no header of its own: what it is checked against - how many records, the
+/// chunk size and the volume's - is its point's, so encoding and decoding it take the
+/// point.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrPitFull(Vec<ChunkRef>);
+
+impl DrPitFull {
+    /// What a point carries: every chunk of the point before's layout at an offset its
+    /// own cycle did not change. Both ascending by offset.
+    pub fn carry(previous: &[ChunkRef], changed: &[ChunkRef]) -> Self {
+        let mut changed = changed.iter().map(|entry| entry.offset).peekable();
+        Self(
+            previous
+                .iter()
+                .filter(|entry| {
+                    while changed.next_if(|offset| *offset < entry.offset).is_some() {}
+                    changed.peek() != Some(&entry.offset)
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// The carried chunks.
+    pub fn entries(&self) -> &[ChunkRef] {
+        &self.0
+    }
+
+    /// How many chunks it carries: what its point's `carried` says.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether it carries nothing, in which case it is not written.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// As the store holds it: the packed records raw, or a readable array.
+    /// Refused unless it holds as many records as `point` says it carried, and
+    /// is in shape for it.
+    pub fn encode(
+        &self,
+        point: &DrPit,
+        hash: HashAlgorithm,
+        form: ListForm,
+    ) -> Result<Bytes, PointError> {
+        point.check_full(&self.0, hash)?;
+        match form {
+            ListForm::Packed => pack(&self.0, hash).map(Bytes::from),
+            ListForm::Json => serde_json::to_vec(&self.0)
+                .map(Bytes::from)
+                .map_err(|error| PointError::Full {
+                    reason: error.to_string(),
+                }),
+        }
+    }
+
+    /// `point`'s `full` as the store holds it, in either form.
+    pub fn decode(data: &[u8], point: &DrPit, hash: HashAlgorithm) -> Result<Self, PointError> {
+        let entries = match data.first() {
+            Some(b'[') => serde_json::from_slice(data).map_err(|error| PointError::Full {
+                reason: error.to_string(),
+            })?,
+            _ => unpack(data, hash)?,
+        };
+        point.check_full(&entries, hash)?;
+        Ok(Self(entries))
+    }
+}
+
+impl From<Vec<ChunkRef>> for DrPitFull {
+    fn from(entries: Vec<ChunkRef>) -> Self {
+        Self(entries)
     }
 }
 
@@ -285,12 +418,14 @@ pub fn unpack(packed: &[u8], hash: HashAlgorithm) -> Result<Vec<ChunkRef>, Point
 /// no width of their own.
 #[async_trait::async_trait]
 pub trait Points: DrStore {
-    /// Publish a point under its writer's subtree.
+    /// Publish a point under its writer's subtree: its `full` when it carried anything,
+    /// and then the point. In that order, so a point that is there has its `full`.
     async fn put_point(
         &self,
         layout: &Layout,
         side: &Side,
         point: &DrPit,
+        full: &DrPitFull,
         hash: HashAlgorithm,
         form: ListForm,
     ) -> Result<()> {
@@ -302,11 +437,20 @@ pub trait Points: DrStore {
                 ),
             });
         }
-        let key = layout.point(&side.cluster, &side.uid, point.id.seq);
-        let data = point.encode(hash, form).map_err(|error| Error::Config {
-            reason: format!("could not encode point {}: {error}", point.id.seq),
-        })?;
-        self.put(&key, data).await.map(|_| ())
+        let seq = point.id.seq;
+        let unencodable = |error: PointError| Error::Config {
+            reason: format!("could not encode point {seq}: {error}"),
+        };
+        // Both encoded before either is written, so a refused point writes nothing.
+        let data = point.encode(hash, form).map_err(unencodable)?;
+        let full_data = full.encode(point, hash, form).map_err(unencodable)?;
+        if !full.is_empty() {
+            self.put(&layout.full(&side.cluster, &side.uid, seq), full_data)
+                .await?;
+        }
+        self.put(&layout.point(&side.cluster, &side.uid, seq), data)
+            .await
+            .map(|_| ())
     }
 
     /// A side's point, if it has published one under that sequence. As for the side
@@ -335,6 +479,46 @@ pub trait Points: DrStore {
             )));
         }
         Ok(Some(point))
+    }
+
+    /// A side's point merged with its `full`: the whole layout under `SyntheticFull`,
+    /// and only `changed` under `IncrementalOnly`. The `full` is fetched only when the
+    /// point says it carried something, and one that is then absent, or holds another
+    /// count, is an error rather than an empty list.
+    async fn get_layout(
+        &self,
+        layout: &Layout,
+        side: &Side,
+        seq: u64,
+        hash: HashAlgorithm,
+    ) -> Result<Option<Vec<ChunkRef>>> {
+        let Some(point) = self.get_point(layout, side, seq, hash).await? else {
+            return Ok(None);
+        };
+        let full = match point.carried {
+            0 => DrPitFull::default(),
+            count => {
+                let key = layout.full(&side.cluster, &side.uid, seq);
+                let malformed = |reason: String| Error::Malformed {
+                    key: key.clone(),
+                    reason,
+                };
+                let Some(data) = self.get_opt(&key).await? else {
+                    return Err(malformed(format!(
+                        "point {seq} carried {count} chunks and there is no full"
+                    )));
+                };
+                DrPitFull::decode(&data, &point, hash)
+                    .map_err(|error| malformed(error.to_string()))?
+            }
+        };
+        point
+            .layout(&full)
+            .map(Some)
+            .map_err(|error| Error::Malformed {
+                key: layout.point(&side.cluster, &side.uid, seq),
+                reason: error.to_string(),
+            })
     }
 }
 

@@ -1,7 +1,7 @@
 //! A point's encoding, without a store.
 
 use dr_store::{
-    pack, unpack, Checksum, ChunkRef, DrPit, HashAlgorithm, ListForm, PitId, PointError,
+    pack, unpack, Checksum, ChunkRef, DrPit, DrPitFull, HashAlgorithm, ListForm, PitId, PointError,
 };
 use serde_json::{json, Value};
 
@@ -262,4 +262,152 @@ fn a_field_this_reader_does_not_know_is_ignored() {
 fn base64_of(data: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+/// The point after `point`: chunk 3 changed again, chunk 5 for the first time.
+fn next(hash: HashAlgorithm) -> (DrPit, DrPitFull) {
+    let mut next = point(hash);
+    next.id.seq = 8;
+    next.changed = vec![entry(hash, 3, 4), entry(hash, 5, 5)];
+    let full = DrPitFull::carry(&point(hash).changed, &next.changed);
+    next.carried = full.len() as u64;
+    (next, full)
+}
+
+#[test]
+fn a_synthetic_full_point_carries_what_did_not_change() {
+    for hash in HASHES {
+        let (next, full) = next(hash);
+        // Chunk 3's old digest is gone: it changed.
+        assert_eq!(full.entries(), [entry(hash, 0, 1), entry(hash, 15, 3)]);
+        let layout = next.layout(&full).unwrap();
+        assert_eq!(
+            layout,
+            vec![
+                entry(hash, 0, 1),
+                entry(hash, 3, 4),
+                entry(hash, 5, 5),
+                entry(hash, 15, 3)
+            ]
+        );
+        // The point after that carries this one's whole layout, less what changes.
+        assert_eq!(
+            DrPitFull::carry(&layout, &[entry(hash, 0, 6)]).entries(),
+            [entry(hash, 3, 4), entry(hash, 5, 5), entry(hash, 15, 3)]
+        );
+
+        for form in [ListForm::Packed, ListForm::Json] {
+            let data = full.encode(&next, hash, form).unwrap();
+            assert_eq!(
+                DrPitFull::decode(&data, &next, hash).unwrap(),
+                full,
+                "{hash:?} {form:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn full_is_its_own_object_of_raw_records() {
+    let hash = HashAlgorithm::Blake3;
+    let (next, full) = next(hash);
+    // The point names how many it carried, and holds none of them.
+    let value: Value =
+        serde_json::from_slice(&next.encode(hash, ListForm::Packed).unwrap()).unwrap();
+    assert_eq!(value["carried"], json!(2));
+    assert!(value.get("full").is_none());
+    // full is the records themselves: no header and no base64.
+    let data = full.encode(&next, hash, ListForm::Packed).unwrap();
+    assert_eq!(
+        data.as_ref(),
+        pack(full.entries(), hash).unwrap().as_slice()
+    );
+    // Readable, it is an array, told from packed records by its first byte.
+    let readable = full.encode(&next, hash, ListForm::Json).unwrap();
+    assert_eq!(readable[0], b'[');
+    assert_eq!(data[0], 0);
+}
+
+#[test]
+fn a_full_out_of_shape_is_refused() {
+    let hash = HashAlgorithm::Blake3;
+    let (next, full) = next(hash);
+
+    let mut short = full.entries().to_vec();
+    short.pop();
+    let mut unsorted = full.entries().to_vec();
+    unsorted.reverse();
+    let mut wide = full.entries().to_vec();
+    wide[0] = entry(HashAlgorithm::Blake2b512, 0, 1);
+    let cases = [
+        (
+            short,
+            PointError::Carried {
+                carried: 2,
+                full: 1,
+            },
+        ),
+        (
+            unsorted,
+            PointError::Order {
+                offset: 0,
+                previous: 60 * MIB,
+            },
+        ),
+        (
+            wide,
+            PointError::Width {
+                offset: 0,
+                expected: 32,
+                got: 64,
+            },
+        ),
+    ];
+    for (bad, error) in cases {
+        // A writer cannot write it...
+        let data = serde_json::to_vec(&bad).unwrap();
+        assert_eq!(
+            DrPitFull::from(bad).encode(&next, hash, ListForm::Packed),
+            Err(error.clone())
+        );
+        // ...and a reader handed one anyway refuses it.
+        assert_eq!(DrPitFull::decode(&data, &next, hash), Err(error));
+    }
+
+    // A full cut short is never read as a shorter list.
+    let data = full.encode(&next, hash, ListForm::Packed).unwrap();
+    assert_eq!(
+        DrPitFull::decode(&data[..40], &next, hash),
+        Err(PointError::Carried {
+            carried: 2,
+            full: 1
+        })
+    );
+    assert_eq!(
+        DrPitFull::decode(&data[..41], &next, hash),
+        Err(PointError::Length {
+            len: 41,
+            record: 40
+        })
+    );
+    // An empty full is no full, which a point that carried anything does not have.
+    assert_eq!(
+        DrPitFull::decode(&[], &next, hash),
+        Err(PointError::Carried {
+            carried: 2,
+            full: 0
+        })
+    );
+    assert!(matches!(
+        DrPitFull::decode(b"[{", &next, hash),
+        Err(PointError::Full { .. })
+    ));
+
+    // Halves naming the same offset: two answers for one chunk.
+    let mut overlapping = full.entries().to_vec();
+    overlapping.insert(1, entry(hash, 3, 1));
+    assert_eq!(
+        next.layout(&DrPitFull::from(overlapping)),
+        Err(PointError::Overlap { offset: 12 * MIB })
+    );
 }
