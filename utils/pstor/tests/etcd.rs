@@ -1,7 +1,7 @@
 use composer::{Binary, Builder, ComposeTest, ContainerSpec};
 use pstor::{
-    etcd::Etcd, ApiVersion, ObjectKey, StorableObject, Store, StoreKv, StoreKvWatcher, StoreObj,
-    WatchEvent, WatchKey, WatchResult,
+    etcd::Etcd, ApiVersion, Error, ObjectKey, StorableObject, Store, StoreKv, StoreKvWatcher,
+    StoreObj, WatchEvent, WatchKey, WatchResult,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -173,18 +173,29 @@ async fn test_obj_cas(endpoint: &str, unleased: &mut Etcd) {
     assert_eq!(committed, object);
 
     object.value = 3;
-    assert!(leased.put_obj_cas(&object, first_rev).await.is_err());
-    assert!(unleased.put_obj_cas(&object, first_rev).await.is_err());
+    for client in [&mut leased, unleased] {
+        let err = client.put_obj_cas(&object, first_rev).await.unwrap_err();
+        assert!(matches!(err, Error::Put { .. }), "{err}");
+        let revisions = format!("expected {first_rev}, found {current_rev}");
+        assert!(err.to_string().contains(&revisions), "{err}");
+    }
     let mut stale = leased.clone();
     leased.revoke().await.unwrap();
-    stale
-        .put_obj_cas(&object, current_rev)
-        .await
-        .expect_err("revoked owner must not write even with the current revision");
+    let err = stale.put_obj_cas(&object, current_rev).await.unwrap_err();
+    assert!(matches!(err, Error::FailedLock { .. }), "{err}");
+    assert!(err.to_string().contains(&key.key()), "{err}");
+    let err = stale.put_obj_cas(&object, first_rev).await.unwrap_err();
+    assert!(matches!(err, Error::Put { .. }), "{err}");
     assert_eq!(
         unleased.get_obj::<TestStruct>(&key).await.unwrap(),
         (committed, current_rev)
     );
+
+    object.name.push_str("-new");
+    let err = stale.put_obj_cas(&object, 0).await.unwrap_err();
+    assert!(matches!(err, Error::FailedLock { .. }), "{err}");
+    let result = unleased.get_obj::<TestStruct>(&object.key()).await;
+    assert!(matches!(result, Err(Error::MissingEntry { .. })));
 }
 
 async fn test_kv_watcher(_test: ComposeTest) -> Result<(), etcd_client::Error> {
