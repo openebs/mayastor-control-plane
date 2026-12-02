@@ -164,8 +164,8 @@ fn cfg(side: &Side, peer: &str, role: Role) -> DrConfig {
         role,
         cluster_size: 4 << 20,
         chunk_size: 4 << 20,
-        upload_format: UploadFormat::SyntheticFull,
-        dedup: true,
+        upload_format: UploadFormat::IncrementalOnly,
+        dedup: false,
         hash: HashAlgorithm::Blake3,
         disabled: None,
     }

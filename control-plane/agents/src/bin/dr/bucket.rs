@@ -205,9 +205,10 @@ impl Bucket {
             // Derived from the cluster size once the changed-chunk set exists to say how;
             // until then they are the same.
             chunk_size: cluster_size,
-            // The phase 1 format.
-            upload_format: UploadFormat::SyntheticFull,
-            dedup: true,
+            // Points carry only what their cycle changed, and each chunk belongs to the
+            // point that introduced it, so pruning is by prefix.
+            upload_format: UploadFormat::IncrementalOnly,
+            dedup: false,
             hash: HashAlgorithm::Blake3,
             disabled: None,
         };
