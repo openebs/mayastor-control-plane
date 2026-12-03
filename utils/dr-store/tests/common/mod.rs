@@ -229,7 +229,7 @@ pub async fn sides(store: &dyn DrStore) {
     assert_eq!(store.get_state(layout, &west).await.unwrap(), None);
     // Published only under the side it names.
     let error = store.put_state(layout, &west, &state).await.unwrap_err();
-    assert!(matches!(error, Error::Config { .. }), "{error}");
+    assert!(matches!(error, Error::Refused { .. }), "{error}");
 
     // A second cluster answering to the peer's name - a cluster rebuilt under the same
     // name, say - is refused rather than guessed between.
@@ -372,7 +372,7 @@ pub async fn points(store: &dyn DrStore) {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Config { .. }), "{error}");
+    assert!(matches!(error, Error::Refused { .. }), "{error}");
 
     // An incremental point has no full, and its layout is what it changed.
     assert!(store
@@ -420,7 +420,7 @@ pub async fn points(store: &dyn DrStore) {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Config { .. }), "{error}");
+    assert!(matches!(error, Error::Refused { .. }), "{error}");
     assert!(store
         .get_point(layout, &east, 7, hash)
         .await
