@@ -1,4 +1,4 @@
-use crate::error::{Error, Operation, Result};
+use crate::error::{ConfigError, Error, Operation, Result};
 use bytes::Bytes;
 use futures::StreamExt;
 use object_store::{
@@ -169,9 +169,7 @@ impl Store {
     /// A store on a bucket.
     pub fn s3(config: &S3Config) -> Result<Self> {
         if config.bucket.is_empty() {
-            return Err(Error::Config {
-                reason: "a bucket must be named".to_string(),
-            });
+            return Err(ConfigError::NoBucket.into());
         }
         let builder = match &config.keys {
             Some(keys) => AmazonS3Builder::new()
@@ -191,9 +189,7 @@ impl Store {
             .with_allow_http(true)
             .with_retry(RetryConfig::default())
             .build()
-            .map_err(|error| Error::Config {
-                reason: error.to_string(),
-            })?;
+            .map_err(|source| ConfigError::Builder { source })?;
         let conditional = Conditional::signed(config, &s3, &connector);
         Ok(Self {
             inner: Arc::new(s3),
@@ -310,9 +306,7 @@ impl DrStore for Store {
 
 /// A store's CA that cannot be trusted as given.
 fn ca_error(reason: String) -> Error {
-    Error::Config {
-        reason: format!("the store's CA: {reason}"),
-    }
+    ConfigError::Ca { reason }.into()
 }
 
 /// Drain a listing into keys, with this cluster's error on it.
@@ -400,14 +394,12 @@ impl Signed {
             .uri(format!("{}/{}", self.base, key))
             .header(http::header::IF_MATCH, etag)
             .body(HttpRequestBody::empty())
-            .map_err(|error| Error::Config {
-                reason: format!("could not build a conditional delete: {error}"),
-            })?;
+            .map_err(|source| ConfigError::BuildRequest { source })?;
         let credential: &AwsCredential = &credential;
         AwsAuthorizer::new(credential, "s3", &self.region)
             .try_authorize(&mut request, None)
-            .map_err(|error| Error::Config {
-                reason: format!("could not sign a conditional delete: {error}"),
+            .map_err(|error| ConfigError::SignRequest {
+                reason: error.to_string(),
             })?;
 
         let answer = self.client.execute(request).await.map_err(|error| {
@@ -504,7 +496,15 @@ mod tests {
     fn an_unreadable_ca_is_refused() {
         for ca in ["", "not a certificate"] {
             let error = Store::s3(&config(ca)).unwrap_err();
-            assert!(matches!(error, Error::Config { .. }), "{error}");
+            assert!(
+                matches!(
+                    error,
+                    Error::Config {
+                        source: ConfigError::Ca { .. }
+                    }
+                ),
+                "{error}"
+            );
         }
     }
 }

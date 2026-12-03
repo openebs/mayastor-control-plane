@@ -29,7 +29,7 @@
 //! or that holds another count, is an error rather than an empty list.
 
 use crate::{
-    error::{Error, Result},
+    error::{Error, MalformedError, RefusedError, Result},
     Checksum, ChunkRef, DrStore, HashAlgorithm, Layout, PitId, Side, VERSION,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -430,17 +430,14 @@ pub trait Points: DrStore {
         form: ListForm,
     ) -> Result<()> {
         if point.id.writer != side.cluster {
-            return Err(Error::Config {
-                reason: format!(
-                    "a point written by '{}' cannot be published as '{side}'",
-                    point.id.writer
-                ),
-            });
+            return Err(RefusedError::PointOfOtherSide {
+                writer: point.id.writer.clone(),
+                side: side.clone(),
+            }
+            .into());
         }
         let seq = point.id.seq;
-        let unencodable = |error: PointError| Error::Config {
-            reason: format!("could not encode point {seq}: {error}"),
-        };
+        let unencodable = |source| Error::from(RefusedError::Unencodable { seq, source });
         // Both encoded before either is written, so a refused point writes nothing.
         let data = point.encode(hash, form).map_err(unencodable)?;
         let full_data = full.encode(point, hash, form).map_err(unencodable)?;
@@ -467,16 +464,15 @@ pub trait Points: DrStore {
         let Some(data) = self.get_opt(&key).await? else {
             return Ok(None);
         };
-        let malformed = |reason: String| Error::Malformed {
-            key: key.clone(),
-            reason,
-        };
-        let point = DrPit::decode(&data, hash).map_err(|error| malformed(error.to_string()))?;
+        let point = DrPit::decode(&data, hash).map_err(|error| Error::malformed(&key, error))?;
         if point.id.writer != side.cluster || point.id.seq != seq {
-            return Err(malformed(format!(
-                "it is point {} of '{}'",
-                point.id.seq, point.id.writer
-            )));
+            return Err(Error::malformed(
+                key,
+                MalformedError::OtherPoint {
+                    writer: point.id.writer,
+                    seq: point.id.seq,
+                },
+            ));
         }
         Ok(Some(point))
     }
@@ -499,26 +495,23 @@ pub trait Points: DrStore {
             0 => DrPitFull::default(),
             count => {
                 let key = layout.full(&side.cluster, &side.uid, seq);
-                let malformed = |reason: String| Error::Malformed {
-                    key: key.clone(),
-                    reason,
-                };
                 let Some(data) = self.get_opt(&key).await? else {
-                    return Err(malformed(format!(
-                        "point {seq} carried {count} chunks and there is no full"
-                    )));
+                    return Err(Error::malformed(
+                        key,
+                        MalformedError::NoFull {
+                            seq,
+                            carried: count,
+                        },
+                    ));
                 };
                 DrPitFull::decode(&data, &point, hash)
-                    .map_err(|error| malformed(error.to_string()))?
+                    .map_err(|error| Error::malformed(&key, error))?
             }
         };
         point
             .layout(&full)
             .map(Some)
-            .map_err(|error| Error::Malformed {
-                key: layout.point(&side.cluster, &side.uid, seq),
-                reason: error.to_string(),
-            })
+            .map_err(|error| Error::malformed(layout.point(&side.cluster, &side.uid, seq), error))
     }
 }
 

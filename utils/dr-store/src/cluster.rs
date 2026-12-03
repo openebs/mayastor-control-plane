@@ -1,7 +1,7 @@
 //! What a cluster publishes about itself, outside any relationship.
 
 use crate::{
-    error::{Error, Result},
+    error::{Error, MalformedError, Result},
     side::{encode, read},
     DrStore, Prefix, VERSION,
 };
@@ -64,10 +64,13 @@ pub trait Clusters: DrStore {
             return Ok(None);
         };
         if cfg.cluster != cluster || cfg.uid != uid {
-            return Err(Error::Malformed {
+            return Err(Error::malformed(
                 key,
-                reason: format!("it describes cluster '{}/{}'", cfg.cluster, cfg.uid),
-            });
+                MalformedError::OtherCluster {
+                    cluster: cfg.cluster,
+                    uid: cfg.uid,
+                },
+            ));
         }
         Ok(Some(cfg))
     }
