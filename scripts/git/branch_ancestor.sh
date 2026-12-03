@@ -6,6 +6,11 @@
 # git show-branch supports 29 branches; reserve 1 for current branch
 GIT_SHOW_BRANCH_MAX=28
 CURRENT_BRANCH=${CURRENT_BRANCH:-$(git branch --show-current)}
+# On GitHub pull_request events the checkout is a detached HEAD (refs/pull/N/merge), so there is
+# no current branch.
+if [ -z "$CURRENT_BRANCH" ] && [ -n "${GITHUB_REF:-}" ]; then
+  CURRENT_BRANCH="${GITHUB_REF#refs/}"
+fi
 
 ##
 # Given Params:
