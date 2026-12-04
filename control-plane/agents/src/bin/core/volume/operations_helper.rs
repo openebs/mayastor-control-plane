@@ -41,8 +41,8 @@ use stor_port::{
         transport::{
             CreateNexus, CreateReplica, Nexus, NexusId, NexusNvmePreemption, NexusNvmfConfig,
             NodeBugFix, NodeId, NvmeReservation, NvmfControllerIdRange, Protocol, PublishVolume,
-            Replica, ReplicaId, ReplicaOwners, ReplicaTopology, ResizeNexus, ResizeReplica, Volume,
-            VolumeShareProtocol, VolumeState, VolumeTargetMode,
+            Replica, ReplicaId, ReplicaOwners, ReplicaSpareInfo, ReplicaTopology, ResizeNexus,
+            ResizeReplica, Volume, VolumeShareProtocol, VolumeState, VolumeTargetMode,
         },
     },
     HostAccessControl,
@@ -383,7 +383,9 @@ impl OperationGuardArc<VolumeSpec> {
             .await?;
 
         // Create the data replica from the pool candidates
-        let result = self.create_volume_replica_with(registry, candidates).await;
+        let result = self
+            .create_volume_replica_with(registry, candidates, None)
+            .await;
         let replica = self
             .validate_update_step(registry, result, &spec_clone)
             .await?;
@@ -728,6 +730,7 @@ impl OperationGuardArc<VolumeSpec> {
         &self,
         registry: &Registry,
         candidates: Vec<CreateReplica>,
+        spare: Option<ReplicaSpareInfo>,
     ) -> Result<Replica, SvcError> {
         let mut result = Err(SvcError::NotEnoughResources {
             source: NotEnough::OfReplicas { have: 0, need: 1 },
@@ -738,6 +741,9 @@ impl OperationGuardArc<VolumeSpec> {
                     attempt.share = Protocol::None;
                 }
             }
+            // Persisted with the replica spec, so a spare can be identified even if the
+            // pool drain spec is not updated with its id, eg: after a crash.
+            attempt.spare = spare.clone();
 
             result = OperationGuardArc::<ReplicaSpec>::create(registry, &attempt).await;
             if result.is_ok() {
@@ -752,6 +758,7 @@ impl OperationGuardArc<VolumeSpec> {
         &self,
         registry: &Registry,
         count: usize,
+        spare: Option<ReplicaSpareInfo>,
     ) -> Result<Vec<ReplicaId>, SvcError> {
         let mut created_replicas = Vec::with_capacity(count);
         let mut candidate_error = None;
@@ -765,7 +772,10 @@ impl OperationGuardArc<VolumeSpec> {
                 }
             };
 
-            match self.create_volume_replica_with(registry, candidates).await {
+            match self
+                .create_volume_replica_with(registry, candidates, spare.clone())
+                .await
+            {
                 Ok(replica) => {
                     self.debug(&format!("Successfully created replica '{}'", replica.uuid));
                     created_replicas.push(replica.uuid);

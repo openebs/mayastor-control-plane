@@ -969,6 +969,7 @@ impl From<&dyn CreateReplicaInfo> for CreateReplica {
             allowed_hosts: data.allowed_hosts(),
             kind: None,
             encrypted: data.encrypted(),
+            spare: None,
         }
     }
 }
@@ -1267,6 +1268,8 @@ impl TryFrom<replica::ReplicaSpec> for ReplicaSpec {
                 .map(replica::ReplicaKind::try_from)
                 .map(|k| k.unwrap_or_default().into()),
             encrypted: value.encrypted.unwrap_or_default(),
+            // Not carried over grpc, only used by the core agent.
+            spare: None,
         })
     }
 }

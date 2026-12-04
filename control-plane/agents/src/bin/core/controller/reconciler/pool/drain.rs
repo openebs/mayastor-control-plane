@@ -4,7 +4,7 @@ use crate::controller::{
 };
 use stor_port::types::v0::{
     store::{
-        pool::{DrainConfig, DrainPhase, DrainProgressOp, PhaseReason, PoolSpec, UnwindSpare},
+        pool::{DrainConfig, DrainPhase, DrainProgressOp, PhaseReason, PoolSpec},
         replica::ReplicaSpec,
         volume::{OverReplicationRequester, VolumeSpec},
     },
@@ -27,10 +27,6 @@ pub(crate) async fn drain_state_promoter(context: &PollContext) {
 
 /// Restores the volume runtime replica move metadata from the persisted drain record of every
 /// draining or cancelled pool.
-///
-/// For a cancelled pool, a move whose spare is placed is restored as `Cancelled` (`unwind_spare`
-/// is runtime-only), so the hot-spare reconciler destroys the spare and ends the move. A move
-/// without a placed spare has nothing to unwind and is dropped from the pool record instead.
 pub(crate) async fn populate_missing_drain_config(context: &PollContext) {
     let pools = context
         .specs()
@@ -38,9 +34,6 @@ pub(crate) async fn populate_missing_drain_config(context: &PollContext) {
         .into_iter()
         .chain(context.specs().pools_rsc_cancelled());
     for pool_id in pools {
-        let Ok(mut pool_guard) = context.specs().guarded_pool(&pool_id).await else {
-            continue;
-        };
         let Ok(pool_spec) = context.specs().pool(&pool_id) else {
             continue;
         };
@@ -50,45 +43,12 @@ pub(crate) async fn populate_missing_drain_config(context: &PollContext) {
         else {
             continue;
         };
-        let is_cancelled = pool_spec.is_drain_cancelled();
-        for mut drain_config in moves {
+        for drain_config in moves {
             let Ok(mut volume) = context.specs().volume(&drain_config.volume).await else {
                 continue;
             };
             if volume.as_ref().has_over_replication() {
                 continue;
-            }
-            if is_cancelled {
-                if drain_config.spare_not_placed() {
-                    info!(
-                        pool.id = %pool_id,
-                        volume.uuid = %drain_config.volume,
-                        "Drain cancelled, spare not placed, dropping replica move"
-                    );
-                    let request = DrainProgressOp::RemoveReplicaMove(drain_config);
-                    if let Err(error) = pool_guard
-                        .update_drain_state(context.registry(), request)
-                        .await
-                    {
-                        error!(
-                            pool.id = %pool_id,
-                            error = %error,
-                            "Failed to drop replica move of cancelled drain"
-                        );
-                    }
-                    continue;
-                }
-                drain_config.unwind_spare = Some(UnwindSpare::Cancelled);
-            } else if let Some(replica) = drain_config.spare() {
-                if let Ok(replica) = context.registry().replica(replica).await {
-                    if context
-                        .specs()
-                        .pool(&replica.pool_id)
-                        .is_ok_and(|p| p.drain_state().is_some())
-                    {
-                        drain_config.unwind_spare = Some(UnwindSpare::Respare);
-                    }
-                }
             }
             info!(
                 pool.id = %pool_id,
