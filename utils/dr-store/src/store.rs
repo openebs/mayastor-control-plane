@@ -1,4 +1,7 @@
-use crate::error::{BuildRequestSnafu, BuilderSnafu, ConfigError, Error, Operation, Result};
+use crate::error::{
+    BuildRequestSnafu, BuilderSnafu, CaSnafu, ConfigError, Error, Operation, Result,
+    SignRequestSnafu,
+};
 use bytes::Bytes;
 use futures::StreamExt;
 use object_store::{
@@ -178,7 +181,7 @@ impl Store {
                 .with_secret_access_key(&keys.secret_access_key),
             None => AmazonS3Builder::from_env(),
         };
-        let connector = crate::http::Connector::new(config.ca.as_deref()).map_err(ca_error)?;
+        let connector = crate::http::Connector::new(config.ca.as_deref()).context(CaSnafu)?;
         let s3 = builder
             .with_http_connector(connector.clone())
             .with_bucket_name(&config.bucket)
@@ -305,11 +308,6 @@ impl DrStore for Store {
     }
 }
 
-/// A store's CA that cannot be trusted as given.
-fn ca_error(reason: String) -> Error {
-    ConfigError::Ca { reason }.into()
-}
-
 /// Drain a listing into keys, with this cluster's error on it.
 async fn collect(
     prefix: &str,
@@ -399,9 +397,7 @@ impl Signed {
         let credential: &AwsCredential = &credential;
         AwsAuthorizer::new(credential, "s3", &self.region)
             .try_authorize(&mut request, None)
-            .map_err(|error| ConfigError::SignRequest {
-                reason: error.to_string(),
-            })?;
+            .context(SignRequestSnafu)?;
 
         let answer = self.client.execute(request).await.map_err(|error| {
             // No answer at all: a timeout, a refused connection, a dropped socket.
@@ -453,6 +449,7 @@ fn path(key: &str) -> Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::CaError;
 
     /// A config is logged whole wherever it is in a span, so the secret has to be what
     /// its debug form leaves out.
@@ -495,17 +492,19 @@ mod tests {
     /// first reached.
     #[test]
     fn an_unreadable_ca_is_refused() {
+        let ca_error = |ca: &str| match Store::s3(&config(ca)).unwrap_err() {
+            Error::Config {
+                source: ConfigError::Ca { source },
+            } => source,
+            error => panic!("{ca:?}: {error}"),
+        };
+        // Nothing in it that reads as a certificate.
         for ca in ["", "not a certificate"] {
-            let error = Store::s3(&config(ca)).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    Error::Config {
-                        source: ConfigError::Ca { .. }
-                    }
-                ),
-                "{error}"
-            );
+            let error = ca_error(ca);
+            assert!(matches!(error, CaError::NoCertificate), "{ca:?}: {error}");
         }
+        // A certificate block whose contents are not base64.
+        let error = ca_error("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n");
+        assert!(matches!(error, CaError::Pem { .. }), "{error}");
     }
 }
