@@ -1,3 +1,4 @@
+use crate::{http::CaError, point::PointError, Side};
 use snafu::Snafu;
 
 /// The verb a store failure happened under.
@@ -77,8 +78,8 @@ pub enum Error {
     ///
     /// Never read as absent. A peer whose document cannot be read is not a peer that has
     /// not joined, and treating it as one is how a relationship in use gets torn down.
-    #[snafu(display("'{key}' is malformed: {reason}"))]
-    Malformed { key: String, reason: String },
+    #[snafu(display("'{key}' is malformed: {source}"))]
+    Malformed { key: String, source: MalformedError },
 
     /// More than one cluster answers to the name a peer is expected under, and nothing
     /// says which is the live one.
@@ -86,9 +87,107 @@ pub enum Error {
     AmbiguousPeer { peer: String, uids: Vec<String> },
 
     /// The store could not be built from what it was given, or cannot do what was asked
-    /// of it at all.
-    #[snafu(display("Store configuration: {reason}"))]
-    Config { reason: String },
+    /// of it at all. Fixed by changing the pair, not by asking again.
+    #[snafu(display("Store configuration: {source}"))]
+    Config { source: ConfigError },
+
+    /// Asked to write what must not be written, so nothing was. A bug in the caller,
+    /// not in the store or the pair.
+    #[snafu(display("Refused to write: {source}"))]
+    Refused { source: RefusedError },
+}
+
+/// Why a store cannot be built, or cannot do what was asked of it.
+#[allow(missing_docs)]
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub(crate)))]
+pub enum ConfigError {
+    #[snafu(display("a bucket must be named"))]
+    NoBucket,
+    #[snafu(display("{source}"))]
+    Builder { source: object_store::Error },
+    #[snafu(display("the store's CA: {source}"))]
+    Ca { source: CaError },
+    #[snafu(display("{operation} on '{key}': {source}"))]
+    Unsupported {
+        operation: Operation,
+        key: String,
+        source: object_store::Error,
+    },
+    #[snafu(display("could not build a conditional delete: {source}"))]
+    BuildRequest { source: http::Error },
+    #[snafu(display("could not sign a conditional delete: {source}"))]
+    SignRequest { source: object_store::Error },
+}
+
+/// What a caller asked to write that is not written.
+#[allow(missing_docs)]
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub(crate)))]
+pub enum RefusedError {
+    #[snafu(display("the state of '{cluster}' cannot be published as '{side}'"))]
+    StateOfOtherSide { cluster: String, side: Side },
+    #[snafu(display("a point written by '{writer}' cannot be published as '{side}'"))]
+    PointOfOtherSide { writer: String, side: Side },
+    #[snafu(display("point {seq}: {source}"))]
+    Unencodable { seq: u64, source: PointError },
+    #[snafu(display("could not encode a document: {source}"))]
+    Encode { source: serde_json::Error },
+}
+
+/// How an object is not what its key says it is.
+#[allow(missing_docs)]
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub(crate)))]
+pub enum MalformedError {
+    #[snafu(display("{source}"))]
+    Json { source: serde_json::Error },
+    #[snafu(display("{source}"))]
+    Point { source: PointError },
+    #[snafu(display("it describes side '{side}'"))]
+    OtherSide { side: Side },
+    #[snafu(display("it is the state of '{cluster}'"))]
+    OtherState { cluster: String },
+    #[snafu(display("it describes cluster '{cluster}/{uid}'"))]
+    OtherCluster { cluster: String, uid: String },
+    #[snafu(display("it is point {seq} of '{writer}'"))]
+    OtherPoint { writer: String, seq: u64 },
+    #[snafu(display("point {seq} carried {carried} chunks and there is no full"))]
+    NoFull { seq: u64, carried: u64 },
+}
+
+impl From<ConfigError> for Error {
+    fn from(source: ConfigError) -> Self {
+        Self::Config { source }
+    }
+}
+
+impl From<RefusedError> for Error {
+    fn from(source: RefusedError) -> Self {
+        Self::Refused { source }
+    }
+}
+
+impl Error {
+    /// `key` is there and is not what it says it is.
+    pub(crate) fn malformed(key: impl Into<String>, source: impl Into<MalformedError>) -> Self {
+        Self::Malformed {
+            key: key.into(),
+            source: source.into(),
+        }
+    }
+}
+
+impl From<serde_json::Error> for MalformedError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json { source }
+    }
+}
+
+impl From<PointError> for MalformedError {
+    fn from(source: PointError) -> Self {
+        Self::Point { source }
+    }
 }
 
 impl Error {
@@ -119,9 +218,12 @@ impl Error {
             // The backend cannot do this at all, which no amount of asking again fixes.
             object_store::Error::NotSupported { .. }
             | object_store::Error::NotImplemented { .. }
-            | object_store::Error::InvalidPath { .. } => Self::Config {
-                reason: format!("{operation} on '{key}': {error}"),
-            },
+            | object_store::Error::InvalidPath { .. } => ConfigError::Unsupported {
+                operation,
+                key: key.to_string(),
+                source: error,
+            }
+            .into(),
             _ => Self::Transient {
                 operation,
                 source: error,
@@ -215,7 +317,15 @@ mod tests {
             },
         ] {
             let error = mapped(refused);
-            assert!(matches!(error, Error::Config { .. }), "{error}");
+            assert!(
+                matches!(
+                    error,
+                    Error::Config {
+                        source: ConfigError::Unsupported { .. }
+                    }
+                ),
+                "{error}"
+            );
             assert!(!error.transient(), "{error}");
         }
 

@@ -24,6 +24,7 @@ use object_store::client::{
     HttpRequestBody, HttpResponse, HttpResponseBody, HttpService,
 };
 use rustls::pki_types::{pem::PemObject, CertificateDer};
+use snafu::{ResultExt, Snafu};
 use std::{sync::Arc, time::Duration};
 
 /// How long a connection takes to be made, before it is given up and retried.
@@ -31,6 +32,21 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a request takes to be answered, before it is given up and retried. Its body
 /// is not included: that is read by whoever asked, at their own pace.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why a store's CA cannot be trusted as given.
+#[allow(missing_docs)]
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub(crate)))]
+pub enum CaError {
+    #[snafu(display("it is not PEM: {source}"))]
+    Pem {
+        source: rustls::pki_types::pem::Error,
+    },
+    #[snafu(display("it holds no PEM certificate"))]
+    NoCertificate,
+    #[snafu(display("it holds a certificate that cannot be a root: {source}"))]
+    Root { source: rustls::Error },
+}
 
 /// Builds the store's http client.
 #[derive(Clone, Debug)]
@@ -45,7 +61,7 @@ impl Connector {
     /// Having no system roots is not an error: a plain http store needs none, and an https
     /// one is refused when it is reached, with the reason. A `ca` that holds no certificate,
     /// or one that cannot be read, is.
-    pub(crate) fn new(ca: Option<&str>) -> Result<Self, String> {
+    pub(crate) fn new(ca: Option<&str>) -> Result<Self, CaError> {
         let mut roots = rustls::RootCertStore::empty();
         let native = rustls_native_certs::load_native_certs();
         for error in &native.errors {
@@ -55,12 +71,12 @@ impl Connector {
         if let Some(ca) = ca {
             let certificates = CertificateDer::pem_slice_iter(ca.as_bytes())
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
+                .context(PemSnafu)?;
             if certificates.is_empty() {
-                return Err("it holds no PEM certificate".to_string());
+                return NoCertificateSnafu.fail();
             }
             for certificate in certificates {
-                roots.add(certificate).map_err(|error| error.to_string())?;
+                roots.add(certificate).context(RootSnafu)?;
             }
         }
         Ok(Self::with_roots(roots))

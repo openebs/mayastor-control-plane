@@ -1363,6 +1363,7 @@ name = "dr-store"
 version = "1.0.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "deployer-cluster",
