@@ -486,7 +486,7 @@ impl_component! {
     DrAgent,        2,
     Rest,           2,
     HaClusterAgent, 2,
-    IoEngine,       3,
+    IoEngine,       2,
     CsiNode,        3,
     CsiController,  3,
     HaNodeAgent,    3,
