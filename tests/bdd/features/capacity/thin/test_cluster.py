@@ -322,7 +322,9 @@ def all_volumes_online():
         assert volume.state.status == VolumeStatus("Online")
 
 
-@retry(wait_fixed=100, stop_max_attempt_number=5)
+# The pool usage is refreshed by the control-plane's cache poll, which may take a few cache periods
+# to reflect the allocations made by the io-engine.
+@retry(wait_fixed=200, stop_max_attempt_number=20)
 def no_free_space(pool_id):
     pool = ApiClient.pools_api().get_pool(pool_id)
     assert (
