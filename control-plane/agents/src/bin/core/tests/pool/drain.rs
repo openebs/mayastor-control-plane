@@ -950,32 +950,9 @@ async fn drain_keeps_moving_replica_while_unrelated_faulted_and_spare_online(clu
     })
     .await;
 
-    // Wait for R4 to be added to the nexus, where it rebuilds from R2.
-    let start = std::time::Instant::now();
-    loop {
-        let vol = cluster
-            .rest_v00()
-            .volumes_api()
-            .get_volume(&volume_id)
-            .await
-            .unwrap();
-        let added = vol.state.target.as_ref().is_some_and(|target| {
-            target
-                .children
-                .iter()
-                .any(|c| c.uri.contains(&r4.uuid.to_string()))
-        });
-        if added {
-            break;
-        }
-        assert!(
-            start.elapsed() < DRAIN_TIMEOUT,
-            "Timeout waiting for the spare to be added to the nexus"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    // Bring down R1 and R3 while R4 is rebuilding from R2.
+    // Bring down R1 and R3 as soon as R4 is placed, before it is attached to the nexus. Waiting
+    // for the attach is racy: the rebuild of a small replica completes in ~100ms, and the move
+    // would then legitimately complete before R1 and R3 go down.
     cluster.composer().stop(&r1.node).await.unwrap();
     cluster.composer().stop(&r3.node).await.unwrap();
     wait_child_not_online(cluster, &volume_id, &r1.uuid).await;
@@ -983,7 +960,11 @@ async fn drain_keeps_moving_replica_while_unrelated_faulted_and_spare_online(clu
 
     // If the move already completed we lost the race against the rebuild: fail clearly.
     assert!(
-        has_drain_spec(cluster, &r3.pool).await,
+        has_drain_spec(cluster, &r3.pool).await
+            && volume_replica_specs(cluster, &volume_id)
+                .await
+                .iter()
+                .any(|r| r.uuid == r3.uuid),
         "The move completed before R1 and R3 faulted, the test lost the race"
     );
 

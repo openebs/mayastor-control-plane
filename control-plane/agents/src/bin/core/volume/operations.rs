@@ -925,7 +925,7 @@ impl ResourceReplicas for OperationGuardArc<VolumeSpec> {
             volume_move_replica_candidates(registry, self.as_ref(), request.replica()).await?;
 
         let new_replica = self
-            .create_volume_replica_with(registry, candidates)
+            .create_volume_replica_with(registry, candidates, None)
             .await?;
 
         if let Some(nexus_spec) = &self

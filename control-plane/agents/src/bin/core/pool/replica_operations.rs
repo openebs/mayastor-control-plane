@@ -243,6 +243,19 @@ impl ResourceOwnerUpdate for OperationGuardArc<ReplicaSpec> {
 }
 
 impl OperationGuardArc<ReplicaSpec> {
+    /// Clears the pool drain spare marker from the replica spec.
+    pub(crate) async fn clear_spare(&mut self, registry: &Registry) -> Result<(), SvcError> {
+        if self.lock().spare.is_none() {
+            return Ok(());
+        }
+        // Configuration-only change, we don't need the state.
+        let state = Default::default();
+        let spec_clone = self
+            .start_update(registry, &state, ReplicaOperation::ClearSpare)
+            .await?;
+        self.complete_update(registry, Ok(()), spec_clone).await
+    }
+
     /// Destroy a replica, trying io-engine RPC first and falling back to spec-only
     /// deletion if that fails. Used during pool purge and purge reconciliation.
     pub(crate) async fn destroy_or_purge(

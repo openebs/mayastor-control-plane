@@ -447,6 +447,19 @@ pub struct CreateReplica {
     pub kind: Option<ReplicaKind>,
     /// Data encryption.
     pub encrypted: Option<bool>,
+    /// Set when the replica is created as a pool drain spare.
+    pub spare: Option<ReplicaSpareInfo>,
+}
+
+/// Details of the pool drain a spare replica was created for.
+/// Persisted in the replica spec so a spare can be identified even if the pool drain spec
+/// (which records the spare replica id) could not be updated, eg: after a crash.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct ReplicaSpareInfo {
+    /// The pool being drained.
+    pub pool: PoolId,
+    /// The replica which is being moved off the draining pool.
+    pub moving_replica: ReplicaId,
 }
 
 /// Replica owners which is a volume or none and a list of nexuses.

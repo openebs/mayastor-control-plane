@@ -20,7 +20,7 @@ use stor_port::{
         },
         transport::{
             CreatePool, CreateReplica, NodeId, PoolId, PoolStatus, Replica, ReplicaId,
-            ReplicaOwners, ReplicaStatus,
+            ReplicaOwners, ReplicaStatus, VolumeId,
         },
     },
 };
@@ -237,6 +237,7 @@ impl SpecOperationsHelper for ReplicaSpec {
             }
             ReplicaOperation::Unshare => Ok(()),
             ReplicaOperation::OwnerUpdate(_) => Ok(()),
+            ReplicaOperation::ClearSpare => Ok(()),
             // TODO: Shall we do something here with input size?
             ReplicaOperation::Resize(_) | ReplicaOperation::ResizeExt(_) => Ok(()),
         }?;
@@ -407,6 +408,15 @@ impl ResourceSpecsLocked {
     pub(crate) fn replica_rsc(&self, id: &ReplicaId) -> Option<ResourceMutex<ReplicaSpec>> {
         let specs = self.read();
         specs.replicas.get(id).cloned()
+    }
+
+    /// Get the pool hosting the replica `id`, if it exists and is owned by the volume.
+    pub(crate) fn volume_replica_pool(&self, volume: &VolumeId, id: &ReplicaId) -> Option<PoolId> {
+        let replica = self.replica_rsc(id)?;
+        let replica = replica.lock();
+        replica
+            .owned_by(volume)
+            .then(|| replica.pool_name().clone())
     }
 
     /// Get the node where the replica `id` resides on, if it exists.

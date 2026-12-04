@@ -227,6 +227,7 @@ pub(crate) async fn volume_replica_candidates(
                 allowed_hosts: vec![],
                 kind: None,
                 encrypted: Some(request.encrypted),
+                spare: None,
             }
         })
         .collect::<Vec<_>>())
@@ -277,6 +278,7 @@ pub(crate) async fn volume_move_replica_candidates(
                 allowed_hosts: vec![],
                 kind: None,
                 encrypted: Some(request.encrypted),
+                spare: None,
             }
         })
         .collect::<Vec<_>>())
@@ -587,6 +589,19 @@ impl ResourceSpecsLocked {
     ) -> Result<OperationGuardArc<VolumeSpec>, SvcError> {
         match self.volume_rsc(id) {
             Some(spec) => spec.operation_guard_wait().await,
+            None => Err(VolumeNotFound {
+                vol_id: id.to_string(),
+            }),
+        }
+    }
+
+    /// Get a guarded VolumeSpec for the volume with the given ID without waiting on it.
+    pub(crate) async fn volume_without_wait(
+        &self,
+        id: &VolumeId,
+    ) -> Result<OperationGuardArc<VolumeSpec>, SvcError> {
+        match self.volume_rsc(id) {
+            Some(spec) => spec.operation_guard(),
             None => Err(VolumeNotFound {
                 vol_id: id.to_string(),
             }),

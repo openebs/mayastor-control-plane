@@ -418,6 +418,7 @@ async fn hotspare_replica_count(cluster: &Cluster) {
                 owners: ReplicaOwners::from_volume(volume.uuid()),
                 allowed_hosts: vec![],
                 kind: None,
+                spare: None,
             },
             None,
         )
