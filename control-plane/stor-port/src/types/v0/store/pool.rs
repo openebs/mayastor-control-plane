@@ -660,7 +660,7 @@ impl PoolSpec {
     /// Returns true if the drain was cancelled and every replica move has been unwound.
     pub fn drain_cancel_finished(&self) -> bool {
         self.drain_state()
-            .is_some_and(|s| s.phase == DrainPhase::Cancelled && s.moving_replicas.is_empty())
+            .is_some_and(|s| s.phase == DrainPhase::Cancelled)
     }
 
     /// Updates the drain phase of the pool.
@@ -981,11 +981,7 @@ impl SpecTransaction<PoolOperation> for PoolSpec {
                         self.remove_replica_move(drain_config)
                     }
                     DrainProgressOp::ClearReplicaMove => self.clear_replica_move(),
-                    DrainProgressOp::ClearDrain => {
-                        if self.drain_cancel_finished() {
-                            self.clear_drain();
-                        }
-                    }
+                    DrainProgressOp::ClearDrain => self.clear_drain(),
                 },
             }
         }

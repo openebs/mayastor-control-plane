@@ -19,7 +19,7 @@ use stor_port::{
         transport::{
             CreateReplica, DestroyReplica, Filter, HostNqn, NexusId, NodeId, PoolId, PoolUuid,
             Replica, ReplicaId, ReplicaKind, ReplicaName, ReplicaOwners, ReplicaSpaceUsage,
-            ResizeReplica, ShareReplica, UnshareReplica, VolumeId,
+            ReplicaSpareInfo, ResizeReplica, ShareReplica, UnshareReplica, VolumeId,
         },
     },
     IntoOption, IntoVec,
@@ -969,6 +969,7 @@ impl From<&dyn CreateReplicaInfo> for CreateReplica {
             allowed_hosts: data.allowed_hosts(),
             kind: None,
             encrypted: data.encrypted(),
+            spare: None,
         }
     }
 }
@@ -1267,6 +1268,15 @@ impl TryFrom<replica::ReplicaSpec> for ReplicaSpec {
                 .map(replica::ReplicaKind::try_from)
                 .map(|k| k.unwrap_or_default().into()),
             encrypted: value.encrypted.unwrap_or_default(),
+            spare: value
+                .spare
+                .map(|s| -> Result<_, ReplyError> {
+                    Ok(ReplicaSpareInfo {
+                        pool: s.pool.into(),
+                        moving_replica: ReplicaId::try_from(StringValue(Some(s.moving_replica)))?,
+                    })
+                })
+                .transpose()?,
         })
     }
 }
@@ -1299,6 +1309,10 @@ impl From<ReplicaSpec> for replica::ReplicaSpec {
             }),
             kind: value.kind.map(replica::ReplicaKind::from).map(|k| k as i32),
             encrypted: Some(value.encrypted),
+            spare: value.spare.map(|s| replica::ReplicaSpare {
+                pool: s.pool.to_string(),
+                moving_replica: s.moving_replica.to_string(),
+            }),
         }
     }
 }
