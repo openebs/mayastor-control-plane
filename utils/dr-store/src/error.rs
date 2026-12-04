@@ -1,4 +1,4 @@
-use crate::{point::PointError, Side};
+use crate::{http::CaError, point::PointError, Side};
 use snafu::Snafu;
 
 /// The verb a store failure happened under.
@@ -106,8 +106,8 @@ pub enum ConfigError {
     NoBucket,
     #[snafu(display("{source}"))]
     Builder { source: object_store::Error },
-    #[snafu(display("the store's CA: {reason}"))]
-    Ca { reason: String },
+    #[snafu(display("the store's CA: {source}"))]
+    Ca { source: CaError },
     #[snafu(display("{operation} on '{key}': {source}"))]
     Unsupported {
         operation: Operation,
@@ -116,8 +116,8 @@ pub enum ConfigError {
     },
     #[snafu(display("could not build a conditional delete: {source}"))]
     BuildRequest { source: http::Error },
-    #[snafu(display("could not sign a conditional delete: {reason}"))]
-    SignRequest { reason: String },
+    #[snafu(display("could not sign a conditional delete: {source}"))]
+    SignRequest { source: object_store::Error },
 }
 
 /// What a caller asked to write that is not written.

@@ -34,6 +34,7 @@ mod store;
 pub use checksum::{Checksum, ChecksumError};
 pub use cluster::{ClusterConfig, Clusters};
 pub use error::{ConfigError, Error, MalformedError, Operation, RefusedError, Result};
+pub use http::CaError;
 pub use layout::{Layout, Prefix};
 pub use point::{pack, unpack, DrPit, DrPitFull, ListForm, PointError, Points};
 pub use side::{
