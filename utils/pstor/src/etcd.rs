@@ -380,31 +380,44 @@ impl StoreObj for Etcd {
     ) -> Result<(), Error> {
         let key = object.key().key();
         let obj_value = serde_json::to_vec(object).context(SerialiseValue)?;
-        let cmp = Compare::mod_revision(key.to_string(), CompareOp::Equal, expected_mod_rev);
+        let mut compares = vec![Compare::mod_revision(
+            key.to_string(),
+            CompareOp::Equal,
+            expected_mod_rev,
+        )];
+        if let Some((lease_id, lock_key)) = self.lease_lock()? {
+            compares.push(Compare::lease(lock_key, CompareOp::Equal, lease_id));
+        }
         let put = TxnOp::put(key.to_string(), obj_value, None);
         let get = TxnOp::get(key.to_string(), None);
         let resp = self
             .client
-            .txn(Txn::new().when([cmp]).and_then([put]).or_else([get]))
+            .txn(Txn::new().when(compares).and_then([put]).or_else([get]))
             .await
             .context(Put {
                 key: object.key().key(),
                 value: serde_json::to_string(object).context(SerialiseValue)?,
             })?;
         if !resp.succeeded() {
-            if let TxnOpResponse::Get(g) = &resp.op_responses()[0] {
-                if let Some(kv) = g.kvs().first() {
-                    let mod_rev_found = kv.mod_revision();
-                    tracing::error!("Expected mod_rev: {expected_mod_rev}, Found: {mod_rev_found}");
+            let reason = match resp.op_responses().first() {
+                Some(TxnOpResponse::Get(g)) => {
+                    // etcd compares a missing key as having modification revision zero.
+                    let mod_rev_found = g.kvs().first().map_or(0, KeyValue::mod_revision);
+                    if mod_rev_found == expected_mod_rev {
+                        tracing::error!(%key, "Etcd CAS ownership check failed");
+                        return Err(Error::FailedLock {
+                            reason: format!("Ownership lease check failed for object '{key}'"),
+                        });
+                    }
+                    tracing::error!(%key, expected_mod_rev, mod_rev_found, "Etcd CAS modification revision mismatch");
+                    format!("Etcd Txn Compare failed: expected revision {expected_mod_rev}, found {mod_rev_found}")
                 }
-            }
+                _ => "Etcd Txn Compare failed".to_string(),
+            };
             return Err(Error::Put {
-                key: object.key().key(),
+                key,
                 value: serde_json::to_string(object).context(SerialiseValue)?,
-                source: etcd_client::Error::IoError(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Etcd Txn Compare failed".to_string(),
-                )),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, reason).into(),
             });
         }
 
