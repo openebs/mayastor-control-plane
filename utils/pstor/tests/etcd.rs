@@ -176,8 +176,9 @@ async fn test_obj_cas(endpoint: &str, unleased: &mut Etcd) {
     for client in [&mut leased, unleased] {
         let err = client.put_obj_cas(&object, first_rev).await.unwrap_err();
         assert!(matches!(err, Error::Put { .. }), "{err}");
-        let revisions = format!("expected {first_rev}, found {current_rev}");
-        assert!(err.to_string().contains(&revisions), "{err}");
+        let conflict =
+            format!("Etcd Txn Compare failed: expected revision {first_rev}, found {current_rev}");
+        assert!(err.to_string().contains(&conflict), "{err}");
     }
     let mut stale = leased.clone();
     leased.revoke().await.unwrap();

@@ -410,7 +410,7 @@ impl StoreObj for Etcd {
                         });
                     }
                     tracing::error!(%key, expected_mod_rev, mod_rev_found, "Etcd CAS modification revision mismatch");
-                    format!("Etcd CAS revision mismatch: expected {expected_mod_rev}, found {mod_rev_found}")
+                    format!("Etcd Txn Compare failed: expected revision {expected_mod_rev}, found {mod_rev_found}")
                 }
                 _ => "Etcd Txn Compare failed".to_string(),
             };
