@@ -107,10 +107,10 @@ pub enum Error {
         id: String,
         source: openapi::tower::client::Error<openapi::models::RestJsonError>,
     },
-    /// Error when get pool drain request fails.
-    #[snafu(display("Failed to get pool drain {id}. Error {source}"))]
-    GetPoolDrainError {
-        id: String,
+    /// Error when list pool drains request fails.
+    #[snafu(display("Failed to list pool drains (pool filter: {id:?}). Error {source}"))]
+    ListPoolDrainsError {
+        id: Option<String>,
         source: openapi::tower::client::Error<openapi::models::RestJsonError>,
     },
     /// Error when the pool returned by a successful drain request carries no drain state.
