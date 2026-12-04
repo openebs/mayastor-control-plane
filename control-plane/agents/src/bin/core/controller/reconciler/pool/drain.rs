@@ -117,17 +117,32 @@ pub(crate) async fn populate_missing_drain_config(context: &PollContext) {
 pub(crate) async fn advance_draining_pools(context: &PollContext) {
     for pool_id in context.specs().pools_rsc_draining() {
         let volume_owned_replicas = volume_owned_replica(context, &pool_id).await;
-        let Ok(usage) = context.registry().pool_usage(&pool_id).await else {
-            continue;
-        };
         let Ok(mut pool_guard) = context.specs().guarded_pool(&pool_id).await else {
             continue;
         };
-        match (
-            volume_owned_replicas.len(),
-            usage.repl_count,
-            usage.snap_count,
-        ) {
+        let Some(repl_count) = pool_guard.as_ref().metadata.runtime.replica_count else {
+            continue;
+        };
+        let Some(snap_count) = pool_guard.as_ref().metadata.runtime.snapshot_count else {
+            continue;
+        };
+        if !context.registry().has_pool_state(&pool_id).await {
+            if repl_count == 0 && snap_count == 0 {
+                pool_guard
+                    .update_drain_phase(context.registry(), DrainPhase::Drained, None)
+                    .await;
+                continue;
+            }
+            pool_guard
+                .update_drain_phase(
+                    context.registry(),
+                    DrainPhase::PartiallyDrained,
+                    Some(PhaseReason::OfflinePool),
+                )
+                .await;
+            continue;
+        };
+        match (volume_owned_replicas.len(), repl_count, snap_count) {
             (0, 0, 0) => {
                 if let Some(state) = pool_guard.as_ref().drain_state() {
                     // This can happen if volumes were deleted by user while drain was in progress.
@@ -140,49 +155,30 @@ pub(crate) async fn advance_draining_pools(context: &PollContext) {
                     .await;
             }
             (0, 0, _) => {
-                if let Some(reason) = is_offline_pool_reason(context, &pool_id).await {
+                if pool_guard.as_ref().ignore_snapshot_policy() {
                     pool_guard
                         .update_drain_phase(
                             context.registry(),
                             DrainPhase::PartiallyDrained,
-                            Some(reason),
+                            Some(PhaseReason::SnapshotsRetained),
                         )
                         .await;
                 } else {
-                    if pool_guard.as_ref().ignore_snapshot_policy() {
+                    destroy_pool_snapshots(context, &pool_id).await;
+                    if context.specs().calculate_snap_count(&pool_id) == 0 {
                         pool_guard
-                            .update_drain_phase(
-                                context.registry(),
-                                DrainPhase::PartiallyDrained,
-                                Some(PhaseReason::SnapshotsRetained),
-                            )
+                            .update_drain_phase(context.registry(), DrainPhase::Drained, None)
                             .await;
-                    } else {
-                        destroy_pool_snapshots(context, &pool_id).await;
-                        if context.specs().calculate_snap_count(&pool_id) == 0 {
-                            pool_guard
-                                .update_drain_phase(context.registry(), DrainPhase::Drained, None)
-                                .await;
-                        }
                     }
                 }
             }
             (0, _, _) => {
-                let reason = is_offline_pool_reason(context, &pool_id).await;
                 pool_guard
-                    .update_drain_phase(context.registry(), DrainPhase::AwaitingCleanup, reason)
+                    .update_drain_phase(context.registry(), DrainPhase::AwaitingCleanup, None)
                     .await;
             }
             (_, _, _) => {
-                if let Some(reason) = is_offline_pool_reason(context, &pool_id).await {
-                    pool_guard
-                        .update_drain_phase(
-                            context.registry(),
-                            DrainPhase::PartiallyDrained,
-                            Some(reason),
-                        )
-                        .await;
-                } else if all_single_replica_volumes(context, &pool_id).await
+                if all_single_replica_volumes(context, &pool_id).await
                     && pool_guard.as_ref().is_drain_unsafe()
                 {
                     pool_guard
@@ -231,6 +227,14 @@ pub(crate) async fn handle_awaiting_cleanup(context: &PollContext) {
             continue;
         };
         if empty {
+            // Volumes deleted mid-drain can leave stale move configs behind.
+            if pool_guard
+                .as_ref()
+                .drain_state()
+                .is_some_and(|state| !state.moving_replicas.is_empty())
+            {
+                empty_move_config(context, &mut pool_guard).await;
+            }
             pool_guard
                 .update_drain_phase(context.registry(), DrainPhase::Drained, None)
                 .await;
@@ -467,15 +471,6 @@ async fn all_single_replica_volumes(context: &PollContext, pool: &PoolId) -> boo
         }
     }
     true
-}
-
-/// Returns `Some(PhaseReason::OfflinePool)` if the pool is offline, otherwise None.
-async fn is_offline_pool_reason(context: &PollContext, pool: &PoolId) -> Option<PhaseReason> {
-    if !context.registry().has_pool_state(pool).await {
-        Some(PhaseReason::OfflinePool)
-    } else {
-        None
-    }
 }
 
 /// Returns the number of pools that can be promoted to Draining state.
