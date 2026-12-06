@@ -140,8 +140,39 @@ fn filter_findmnt(
 
 /// findmnt executable name.
 const FIND_MNT: &str = "findmnt";
-/// findmnt arguments, we only want source, target and filesystem type fields.
-const FIND_MNT_ARGS: [&str; 3] = ["-J", "-o", "SOURCE,TARGET,FSTYPE"];
+/// A flat list keeps stacked mounts within serde_json's recursion limit.
+const FIND_MNT_ARGS: [&str; 4] = ["--list", "-J", "-o", "SOURCE,TARGET,FSTYPE"];
+
+#[test]
+fn findmnt_lists_deeply_stacked_mounts() {
+    use std::{fmt::Write, fs, process::Command};
+
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let mut table = String::from("1 0 0:1 / / rw - tmpfs root rw\n");
+    for id in 2..=128 {
+        writeln!(table, "{id} {} 0:2 / /stack rw - tmpfs tmpfs rw", id - 1).unwrap();
+    }
+    fs::write(&path, table).unwrap();
+    for scope in [&[][..], &["-R", "/"]] {
+        let output = Command::new(FIND_MNT)
+            .args(FIND_MNT_ARGS)
+            .args(scope)
+            .args(["--kernel", "--tab-file"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mounts = json["filesystems"].as_array().unwrap();
+        let stacked = mounts.iter().filter(|mount| mount["target"] == "/stack");
+        assert_eq!(stacked.count(), 127);
+    }
+    fs::remove_file(path).unwrap();
+}
 
 /// Execute the Linux utility findmnt, collect the json output,
 /// invoke the filter function and return the filtered results.
