@@ -136,7 +136,7 @@ async fn dr_volume() {
     let layout = Prefix::new("").relationship(SOURCE);
     let side = Side::new("east", pair.cluster_uid.as_str());
     let cfg = bucket
-        .get_cfg(&layout, &side)
+        .cfg(&layout, &side)
         .await
         .unwrap()
         .expect("the side's dr.cfg");
@@ -154,7 +154,7 @@ async fn dr_volume() {
     assert_eq!(cfg.cluster_size, cluster_size as u64);
     assert_eq!(cfg.disabled, None);
     let state = bucket
-        .get_state(&layout, &side)
+        .state(&layout, &side)
         .await
         .unwrap()
         .expect("the side's state.json");
@@ -177,7 +177,7 @@ async fn dr_volume() {
     let source = dr.enable_volume(&amended, None).await.unwrap();
     assert_eq!(source.policy, amended.policy);
     // And leaves the side's progress where it was.
-    assert_eq!(bucket.get_state(&layout, &side).await.unwrap(), Some(state));
+    assert_eq!(bucket.state(&layout, &side).await.unwrap(), Some(state));
 
     // Only the policy can be amended: the role and the pair are fixed once enabled.
     // Changing the role is failover or failback, not a re-enable.

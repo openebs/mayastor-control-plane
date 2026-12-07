@@ -180,14 +180,14 @@ pub async fn sides(store: &dyn DrStore) {
 
     // Nothing published is an answer, not a failure.
     assert_eq!(store.list_sides(layout).await.unwrap(), vec![]);
-    assert_eq!(store.get_cfg(layout, &east).await.unwrap(), None);
-    assert_eq!(store.get_state(layout, &east).await.unwrap(), None);
+    assert_eq!(store.cfg(layout, &east).await.unwrap(), None);
+    assert_eq!(store.state(layout, &east).await.unwrap(), None);
     assert_eq!(store.find_peer(layout, "west").await.unwrap(), None);
 
     let source = cfg(&east, "west", Role::Source);
     store.put_cfg(layout, &source).await.unwrap();
     assert_eq!(
-        store.get_cfg(layout, &east).await.unwrap(),
+        store.cfg(layout, &east).await.unwrap(),
         Some(source.clone())
     );
     // A side that has joined is found, and a point under it does not make it two.
@@ -216,17 +216,17 @@ pub async fn sides(store: &dyn DrStore) {
     let mut state = ClusterState::new("east", source.dr, source.volume, Role::Source);
     store.put_state(layout, &east, &state).await.unwrap();
     assert_eq!(
-        store.get_state(layout, &east).await.unwrap(),
+        store.state(layout, &east).await.unwrap(),
         Some(state.clone())
     );
     state.head = Some(0);
     state.head_at = Some(state.observed_at);
     store.put_state(layout, &east, &state).await.unwrap();
     assert_eq!(
-        store.get_state(layout, &east).await.unwrap(),
+        store.state(layout, &east).await.unwrap(),
         Some(state.clone())
     );
-    assert_eq!(store.get_state(layout, &west).await.unwrap(), None);
+    assert_eq!(store.state(layout, &west).await.unwrap(), None);
     // Published only under the side it names.
     let error = store.put_state(layout, &west, &state).await.unwrap_err();
     assert!(matches!(error, Error::Refused { .. }), "{error}");
@@ -245,13 +245,13 @@ pub async fn sides(store: &dyn DrStore) {
     // read is not a peer that has not joined.
     let garbled = layout.state("west", "uid-1");
     store.put(&garbled, bytes("{ not json")).await.unwrap();
-    let error = store.get_state(layout, &west).await.unwrap_err();
+    let error = store.state(layout, &west).await.unwrap_err();
     assert!(matches!(error, Error::Malformed { .. }), "{error}");
     // As is a document that describes a side other than the one it is filed under.
     let misfiled = layout.cfg("west", "uid-2");
     let other = serde_json::to_vec(&source).unwrap();
     store.put(&misfiled, other.into()).await.unwrap();
-    let error = store.get_cfg(layout, &rebuilt).await.unwrap_err();
+    let error = store.cfg(layout, &rebuilt).await.unwrap_err();
     assert!(matches!(error, Error::Malformed { .. }), "{error}");
     let error = store.find_peer(layout, "west").await.unwrap_err();
     assert!(matches!(error, Error::Malformed { .. }), "{error}");
@@ -265,29 +265,20 @@ pub async fn sides(store: &dyn DrStore) {
 pub async fn clusters(store: &dyn DrStore) {
     let prefix = &Prefix::new("backups");
     assert_eq!(
-        store
-            .get_cluster_cfg(prefix, "east", "uid-1")
-            .await
-            .unwrap(),
+        store.cluster_cfg(prefix, "east", "uid-1").await.unwrap(),
         None
     );
 
     let east = ClusterConfig::new("east", "uid-1");
     store.put_cluster_cfg(prefix, &east).await.unwrap();
     assert_eq!(
-        store
-            .get_cluster_cfg(prefix, "east", "uid-1")
-            .await
-            .unwrap(),
+        store.cluster_cfg(prefix, "east", "uid-1").await.unwrap(),
         Some(east.clone())
     );
     // Keyed on the uid as well as the name: another cluster called `east` is another
     // document.
     assert_eq!(
-        store
-            .get_cluster_cfg(prefix, "east", "uid-2")
-            .await
-            .unwrap(),
+        store.cluster_cfg(prefix, "east", "uid-2").await.unwrap(),
         None
     );
     // Outside every relationship: nothing under one lists it.
@@ -304,7 +295,7 @@ pub async fn clusters(store: &dyn DrStore) {
         .await
         .unwrap();
     let error = store
-        .get_cluster_cfg(prefix, "west", "uid-2")
+        .cluster_cfg(prefix, "west", "uid-2")
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Malformed { .. }), "{error}");
@@ -340,14 +331,14 @@ pub async fn points(store: &dyn DrStore) {
         checksum: checksum(),
     }];
 
-    assert_eq!(store.get_point(layout, &east, 3, hash).await.unwrap(), None);
+    assert_eq!(store.point(layout, &east, 3, hash).await.unwrap(), None);
     for form in [ListForm::Packed, ListForm::Json] {
         store
             .put_point(layout, &east, &point, &DrPitFull::default(), hash, form)
             .await
             .unwrap();
         assert_eq!(
-            store.get_point(layout, &east, 3, hash).await.unwrap(),
+            store.point(layout, &east, 3, hash).await.unwrap(),
             Some(point.clone()),
             "{form:?}"
         );
@@ -381,7 +372,7 @@ pub async fn points(store: &dyn DrStore) {
         .unwrap()
         .is_none());
     assert_eq!(
-        store.get_layout(layout, &east, 3, hash).await.unwrap(),
+        store.point_chunks(layout, &east, 3, hash).await.unwrap(),
         Some(point.changed.clone())
     );
 
@@ -400,7 +391,7 @@ pub async fn points(store: &dyn DrStore) {
             .await
             .unwrap();
         assert_eq!(
-            store.get_layout(layout, &east, 6, hash).await.unwrap(),
+            store.point_chunks(layout, &east, 6, hash).await.unwrap(),
             Some(vec![carried.clone(), point.changed[0].clone()]),
             "{form:?}"
         );
@@ -421,20 +412,19 @@ pub async fn points(store: &dyn DrStore) {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Refused { .. }), "{error}");
-    assert!(store
-        .get_point(layout, &east, 7, hash)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(store.point(layout, &east, 7, hash).await.unwrap().is_none());
     // A point whose full is gone is malformed, never a layout missing those chunks.
     store
         .delete(&layout.full("east", "uid-1", 6))
         .await
         .unwrap();
-    let error = store.get_layout(layout, &east, 6, hash).await.unwrap_err();
+    let error = store
+        .point_chunks(layout, &east, 6, hash)
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::Malformed { .. }), "{error}");
     assert_eq!(
-        store.get_layout(layout, &east, 9, hash).await.unwrap(),
+        store.point_chunks(layout, &east, 9, hash).await.unwrap(),
         None
     );
 
@@ -450,7 +440,7 @@ pub async fn points(store: &dyn DrStore) {
         .await
         .unwrap();
     for seq in [4, 5] {
-        let error = store.get_point(layout, &east, seq, hash).await.unwrap_err();
+        let error = store.point(layout, &east, seq, hash).await.unwrap_err();
         assert!(matches!(error, Error::Malformed { .. }), "{seq}: {error}");
     }
 

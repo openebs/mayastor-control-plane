@@ -53,7 +53,7 @@ pub trait Clusters: DrStore {
 
     /// A cluster's config, if it has published one. As for a side's documents, one that
     /// is there and cannot be read, or that describes another cluster, is an error.
-    async fn get_cluster_cfg(
+    async fn cluster_cfg(
         &self,
         prefix: &Prefix,
         cluster: &str,

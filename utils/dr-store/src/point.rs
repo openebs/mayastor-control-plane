@@ -481,7 +481,7 @@ pub trait Points: DrStore {
     /// A side's point, if it has published one under that sequence. As for the side
     /// documents, one that is there and cannot be read, or that names another writer or
     /// sequence than its key, is an error.
-    async fn get_point(
+    async fn point(
         &self,
         layout: &Layout,
         side: &Side,
@@ -509,14 +509,14 @@ pub trait Points: DrStore {
     /// and only `changed` under `IncrementalOnly`. The `full` is fetched only when the
     /// point says it carried something, and one that is then absent, or holds another
     /// count, is an error rather than an empty list.
-    async fn get_layout(
+    async fn point_chunks(
         &self,
         layout: &Layout,
         side: &Side,
         seq: u64,
         hash: HashAlgorithm,
     ) -> Result<Option<Vec<ChunkRef>>> {
-        let Some(point) = self.get_point(layout, side, seq, hash).await? else {
+        let Some(point) = self.point(layout, side, seq, hash).await? else {
             return Ok(None);
         };
         let full = match point.carried {

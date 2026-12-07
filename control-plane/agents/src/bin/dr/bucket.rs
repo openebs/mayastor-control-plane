@@ -214,7 +214,7 @@ impl Bucket {
         };
         self.timed(self.store.put_cfg(&layout, &cfg)).await?;
         if self
-            .timed(self.store.get_state(&layout, &side))
+            .timed(self.store.state(&layout, &side))
             .await?
             .is_none()
         {

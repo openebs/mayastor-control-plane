@@ -254,7 +254,7 @@ pub trait Sides: DrStore {
     }
 
     /// A side's config, if it has published one.
-    async fn get_cfg(&self, layout: &Layout, side: &Side) -> Result<Option<DrConfig>> {
+    async fn cfg(&self, layout: &Layout, side: &Side) -> Result<Option<DrConfig>> {
         let key = layout.cfg(&side.cluster, &side.uid);
         let Some(cfg) = read::<DrConfig>(self, &key).await? else {
             return Ok(None);
@@ -294,7 +294,7 @@ pub trait Sides: DrStore {
         let mut found = Vec::new();
         for side in self.list_sides(layout).await? {
             if side.cluster == peer {
-                if let Some(cfg) = self.get_cfg(layout, &side).await? {
+                if let Some(cfg) = self.cfg(layout, &side).await? {
                     found.push(cfg);
                 }
             }
@@ -324,7 +324,7 @@ pub trait Sides: DrStore {
     }
 
     /// A side's state, if it has published one.
-    async fn get_state(&self, layout: &Layout, side: &Side) -> Result<Option<ClusterState>> {
+    async fn state(&self, layout: &Layout, side: &Side) -> Result<Option<ClusterState>> {
         let key = layout.state(&side.cluster, &side.uid);
         let Some(state) = read::<ClusterState>(self, &key).await? else {
             return Ok(None);
