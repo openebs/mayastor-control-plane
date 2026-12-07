@@ -188,19 +188,3 @@ fn lead(prefix: &str) -> String {
         prefix => format!("{prefix}/"),
     }
 }
-
-impl Checksum {
-    /// `<aa>/<bb>/<checksum>`: two levels of two hex digits cut from the checksum, then
-    /// the checksum.
-    ///
-    /// Here rather than beside the checksum, because the shard is part of the layout.
-    /// Two levels of two digits give 65,536 shards while capping the fan-out at each
-    /// level to 256; one level of four reaches the same count but puts 65,536 entries
-    /// under a single prefix, which is more than a delimited listing returns in a page.
-    /// It is even because it is cut from a hash, not because of how many shards there
-    /// are. Two hex digits are one byte, and every digest has at least 32.
-    fn sharded(&self) -> String {
-        let (aa, bb) = (self.digest()[0], self.digest()[1]);
-        format!("{aa:02x}/{bb:02x}/{self}")
-    }
-}

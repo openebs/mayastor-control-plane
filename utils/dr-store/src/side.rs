@@ -14,7 +14,7 @@
 
 use crate::{
     error::{Error, MalformedError, RefusedError, Result, UnencodableDocumentSnafu},
-    Checksum, DrStore, Layout,
+    Checksum, DrStore, HashAlgorithm, Layout,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -205,16 +205,6 @@ pub enum UploadFormat {
     /// The same, plus the entries the cycle carried forward, so every point is the
     /// whole layout.
     SyntheticFull,
-}
-
-/// The function whose digest names a chunk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum HashAlgorithm {
-    /// 32-byte names. The default.
-    Blake3,
-    /// 64-byte names.
-    Blake2b512,
 }
 
 /// Names a point: the side that wrote it and its sequence there.

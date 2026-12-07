@@ -1,6 +1,6 @@
 //! What may name a chunk.
 
-use dr_store::{Checksum, ChecksumError};
+use dr_chunk::{Checksum, ChecksumError};
 
 const BLAKE3: &str = "ab12cd34ef567890ab12cd34ef567890ab12cd34ef567890ab12cd34ef567890";
 
@@ -38,4 +38,12 @@ fn text_that_is_not_one_is_refused() {
     assert!(matches!(parse(&not_hex), ChecksumError::Digits { .. }));
     let wide = format!("é{}", &BLAKE3[2..]);
     assert!(matches!(parse(&wide), ChecksumError::Digits { .. }));
+}
+
+#[test]
+fn a_checksum_is_filed_under_its_first_two_bytes() {
+    let checksum: Checksum = BLAKE3.parse().unwrap();
+    assert_eq!(checksum.sharded(), format!("ab/12/{BLAKE3}"));
+    let wide = Checksum::from([0x0f; 64]);
+    assert_eq!(wide.sharded(), format!("0f/0f/{wide}"));
 }

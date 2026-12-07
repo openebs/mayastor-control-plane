@@ -22,7 +22,6 @@
 
 #![deny(missing_docs)]
 
-mod checksum;
 mod cluster;
 mod error;
 mod http;
@@ -31,14 +30,11 @@ mod point;
 mod side;
 mod store;
 
-pub use checksum::{Checksum, ChecksumError};
 pub use cluster::{ClusterConfig, Clusters};
+pub use dr_chunk::{Checksum, ChecksumError, HashAlgorithm};
 pub use error::{ConfigError, Error, MalformedError, Operation, RefusedError, Result};
 pub use http::CaError;
 pub use layout::{Layout, Prefix};
 pub use point::{pack, unpack, DrPit, DrPitFull, ListForm, PointError, Points};
-pub use side::{
-    ChunkRef, ClusterState, DrConfig, HashAlgorithm, PitId, Role, Side, Sides, UploadFormat,
-    VERSION,
-};
+pub use side::{ChunkRef, ClusterState, DrConfig, PitId, Role, Side, Sides, UploadFormat, VERSION};
 pub use store::{DrStore, S3Config, S3Keys, Store};

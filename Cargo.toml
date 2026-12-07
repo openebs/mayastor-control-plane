@@ -26,6 +26,7 @@ members = [
     "rpc",
     "utils/utils-lib",
     "utils/pstor",
+    "utils/dr-chunk",
     "utils/dr-store",
     "utils/pstor-usage",
     "utils/shutdown",
@@ -51,6 +52,7 @@ utils = { path = "./utils/utils-lib" }
 pstor = { path = "./utils/pstor" }
 shutdown = { path = "./utils/shutdown" }
 weighted-scoring = { path = "./utils/weighted-scoring" }
+dr-chunk = { path = "./utils/dr-chunk" }
 dr-store = { path = "./utils/dr-store" }
 # The s3 backend without its reqwest client, whose TLS stack is its own: dr-store gives
 # it a hyper one.
@@ -159,6 +161,8 @@ pbjson = "0.7.0"
 pbjson-build = "0.7.0"
 bytes = "1.8.0"
 base64 = "0.22.1"
+# What names a chunk: the dr store is content addressed by it.
+blake3 = "1.8.7"
 tower = { version = "0.5.1", default-features = false, features = ["timeout", "util"] }
 tower-http = { version = "0.6", features = ["trace", "map-response-body", "auth"] }
 hyper-util = "0.1.10"

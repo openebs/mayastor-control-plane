@@ -118,19 +118,9 @@ pub enum PointError {
     Full { reason: String },
 }
 
-impl HashAlgorithm {
-    /// Bytes in the digest it names a chunk with.
-    pub fn width(self) -> usize {
-        match self {
-            Self::Blake3 => 32,
-            Self::Blake2b512 => 64,
-        }
-    }
-
-    /// Bytes in one record of a packed chunk list.
-    pub fn record(self) -> usize {
-        OFFSET + self.width()
-    }
+/// Bytes in one record of a packed chunk list: the offset, then the digest.
+fn record_len(hash: HashAlgorithm) -> usize {
+    OFFSET + hash.width()
 }
 
 /// The header as written: the fields, and the list beside them in whichever form.
@@ -390,7 +380,7 @@ impl From<Vec<ChunkRef>> for DrPitFull {
 ///
 /// Refuses a digest of another width, which a reader would split at the wrong place.
 pub fn pack(entries: &[ChunkRef], hash: HashAlgorithm) -> Result<Vec<u8>, PointError> {
-    let mut packed = Vec::with_capacity(entries.len() * hash.record());
+    let mut packed = Vec::with_capacity(entries.len() * record_len(hash));
     for ChunkRef { offset, checksum } in entries {
         let digest = checksum.digest();
         if digest.len() != hash.width() {
@@ -410,7 +400,7 @@ pub fn pack(entries: &[ChunkRef], hash: HashAlgorithm) -> Result<Vec<u8>, PointE
 /// Packed records back into a chunk list. Anything but a whole number of them is
 /// refused, never read as a shorter list.
 pub fn unpack(packed: &[u8], hash: HashAlgorithm) -> Result<Vec<ChunkRef>, PointError> {
-    let record = hash.record();
+    let record = record_len(hash);
     if !packed.len().is_multiple_of(record) {
         return LengthSnafu {
             len: packed.len(),

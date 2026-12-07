@@ -1,0 +1,14 @@
+[package]
+name = "dr-chunk"
+description = "How a disaster recovery chunk is named and framed in the store."
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+blake3 = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+snafu = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
