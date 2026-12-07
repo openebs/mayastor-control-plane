@@ -58,7 +58,8 @@ impl ComponentAction for IoEngine {
             .with_env("NVMF_TGT_CRDT", "0")
             .with_env("ENABLE_SNAPSHOT_REBUILD", "true")
             .with_bind(&host_tmp, "/host/tmp")
-            .with_bind("/var/run/dpdk", "/var/run/dpdk");
+            .with_bind("/var/run/dpdk", "/var/run/dpdk")
+            .with_env("MAYASTOR_HB_INITIAL_INTERVAL", "50ms"); // we're starting the io-engine eagerly, so core may not be up yet
 
             if let Some(mtls) = &mtls {
                 spec = mtls.bind(spec).with_args(GrpcMtls::args(&name));
