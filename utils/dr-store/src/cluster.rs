@@ -1,7 +1,7 @@
 //! What a cluster publishes about itself, outside any relationship.
 
 use crate::{
-    error::{Error, Result},
+    error::{Error, MalformedError, Result},
     side::{encode, read},
     DrStore, Prefix, VERSION,
 };
@@ -53,7 +53,7 @@ pub trait Clusters: DrStore {
 
     /// A cluster's config, if it has published one. As for a side's documents, one that
     /// is there and cannot be read, or that describes another cluster, is an error.
-    async fn get_cluster_cfg(
+    async fn cluster_cfg(
         &self,
         prefix: &Prefix,
         cluster: &str,
@@ -64,10 +64,13 @@ pub trait Clusters: DrStore {
             return Ok(None);
         };
         if cfg.cluster != cluster || cfg.uid != uid {
-            return Err(Error::Malformed {
+            return Err(Error::malformed(
                 key,
-                reason: format!("it describes cluster '{}/{}'", cfg.cluster, cfg.uid),
-            });
+                MalformedError::OtherCluster {
+                    cluster: cfg.cluster,
+                    uid: cfg.uid,
+                },
+            ));
         }
         Ok(Some(cfg))
     }

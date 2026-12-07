@@ -17,6 +17,8 @@ uuid = { workspace = true, features = ["serde"] }
 # The side documents, which are json in the store.
 serde = { workspace = true }
 serde_json = { workspace = true }
+# A point's chunk list, packed, inside its json header.
+base64 = { workspace = true }
 
 # The s3 backend. Also what the dr poc used, and what carries gcs and azure behind the
 # same trait when they are wanted.

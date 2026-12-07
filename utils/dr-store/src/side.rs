@@ -13,12 +13,13 @@
 //! agent that has never heard of it", and only the version says which.
 
 use crate::{
-    error::{Error, Result},
+    error::{Error, MalformedError, RefusedError, Result, UnencodableDocumentSnafu},
     Checksum, DrStore, Layout,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use snafu::ResultExt;
 use uuid::Uuid;
 
 /// The schema version this agent writes.
@@ -253,16 +254,16 @@ pub trait Sides: DrStore {
     }
 
     /// A side's config, if it has published one.
-    async fn get_cfg(&self, layout: &Layout, side: &Side) -> Result<Option<DrConfig>> {
+    async fn cfg(&self, layout: &Layout, side: &Side) -> Result<Option<DrConfig>> {
         let key = layout.cfg(&side.cluster, &side.uid);
         let Some(cfg) = read::<DrConfig>(self, &key).await? else {
             return Ok(None);
         };
         if cfg.side() != *side {
-            return Err(Error::Malformed {
+            return Err(Error::malformed(
                 key,
-                reason: format!("it describes side '{}'", cfg.side()),
-            });
+                MalformedError::OtherSide { side: cfg.side() },
+            ));
         }
         Ok(Some(cfg))
     }
@@ -293,7 +294,7 @@ pub trait Sides: DrStore {
         let mut found = Vec::new();
         for side in self.list_sides(layout).await? {
             if side.cluster == peer {
-                if let Some(cfg) = self.get_cfg(layout, &side).await? {
+                if let Some(cfg) = self.cfg(layout, &side).await? {
                     found.push(cfg);
                 }
             }
@@ -313,27 +314,28 @@ pub trait Sides: DrStore {
     async fn put_state(&self, layout: &Layout, side: &Side, state: &ClusterState) -> Result<()> {
         let key = layout.state(&side.cluster, &side.uid);
         if state.cluster != side.cluster {
-            return Err(Error::Config {
-                reason: format!(
-                    "the state of '{}' cannot be published as '{side}'",
-                    state.cluster
-                ),
-            });
+            return Err(RefusedError::StateOfOtherSide {
+                cluster: state.cluster.clone(),
+                side: side.clone(),
+            }
+            .into());
         }
         self.put(&key, encode(state)?).await.map(|_| ())
     }
 
     /// A side's state, if it has published one.
-    async fn get_state(&self, layout: &Layout, side: &Side) -> Result<Option<ClusterState>> {
+    async fn state(&self, layout: &Layout, side: &Side) -> Result<Option<ClusterState>> {
         let key = layout.state(&side.cluster, &side.uid);
         let Some(state) = read::<ClusterState>(self, &key).await? else {
             return Ok(None);
         };
         if state.cluster != side.cluster {
-            return Err(Error::Malformed {
+            return Err(Error::malformed(
                 key,
-                reason: format!("it names side '{}'", state.cluster),
-            });
+                MalformedError::OtherState {
+                    cluster: state.cluster,
+                },
+            ));
         }
         Ok(Some(state))
     }
@@ -342,11 +344,8 @@ pub trait Sides: DrStore {
 impl<S: DrStore + ?Sized> Sides for S {}
 
 pub(crate) fn encode<T: Serialize>(document: &T) -> Result<Bytes> {
-    serde_json::to_vec(document)
-        .map(Bytes::from)
-        .map_err(|error| Error::Config {
-            reason: format!("could not encode a document: {error}"),
-        })
+    let data = serde_json::to_vec(document).context(UnencodableDocumentSnafu)?;
+    Ok(Bytes::from(data))
 }
 
 pub(crate) async fn read<T: DeserializeOwned>(
@@ -358,10 +357,7 @@ pub(crate) async fn read<T: DeserializeOwned>(
     };
     serde_json::from_slice(&data)
         .map(Some)
-        .map_err(|error| Error::Malformed {
-            key: key.to_string(),
-            reason: error.to_string(),
-        })
+        .map_err(|error| Error::malformed(key, error))
 }
 
 /// The last segment of a listed prefix, which comes back with its trailing separator.

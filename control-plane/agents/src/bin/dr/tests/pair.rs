@@ -109,7 +109,7 @@ async fn dr_cluster_pair() {
     let bucket = super::bucket(&cluster);
     let uid = pair.cluster_uid.as_str();
     let published = bucket
-        .get_cluster_cfg(&Prefix::new(""), "east", uid)
+        .cluster_cfg(&Prefix::new(""), "east", uid)
         .await
         .unwrap()
         .expect("the cluster's cluster.cfg");
@@ -126,7 +126,7 @@ async fn dr_cluster_pair() {
     let amended = dr.create_pair(&moved, None).await.unwrap();
     assert_eq!(amended.transport, moved.transport);
     assert!(bucket
-        .get_cluster_cfg(&Prefix::new("moved"), "east", uid)
+        .cluster_cfg(&Prefix::new("moved"), "east", uid)
         .await
         .unwrap()
         .is_some());
@@ -328,7 +328,7 @@ async fn dr_named_credentials() {
     let pair = dr.create_pair(&named("store"), None).await.unwrap();
     // What was published was signed with the named keys.
     assert!(bucket
-        .get_cluster_cfg(&Prefix::new(""), "east", pair.cluster_uid.as_str())
+        .cluster_cfg(&Prefix::new(""), "east", pair.cluster_uid.as_str())
         .await
         .unwrap()
         .is_some());
