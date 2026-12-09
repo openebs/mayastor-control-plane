@@ -16,10 +16,11 @@ use stor_port::{
             dr::{DrClusterPairSpec, DrVolume, DrVolumeSpec, DrVolumeSpecStatus},
         },
         transport::{
-            CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair,
-            DrClusterPairs, DrPairId, DrPitId, DrPoint, DrPoints, DrPolicy,
-            DrVolume as DrVolumeEntry, DrVolumes, EnableDrVolume, Filter, GetDrClusterPair,
-            GetDrPoint, GetDrVolume, ListDrPoints, VolumeId,
+            CreateDrClusterPair, DemoteDrVolume, DestroyDrClusterPair, DisableDrVolume,
+            DrClusterPair, DrClusterPairs, DrPairId, DrPitId, DrPoint, DrPoints, DrPolicy,
+            DrResyncStatus, DrVolume as DrVolumeEntry, DrVolumes, EnableDrVolume, Filter,
+            GetDrClusterPair, GetDrPoint, GetDrVolume, ListDrPoints, PromoteDrVolume,
+            ResyncDrVolume, VolumeId,
         },
     },
 };
@@ -414,6 +415,18 @@ impl Service {
         })
     }
 
+    /// An operation failover will build, on an entry that has to exist.
+    ///
+    /// The entry is checked first, so a caller gets the same not-found now as it will
+    /// once the operation is built.
+    async fn unimplemented<T>(&self, volume: &VolumeId, operation: &str) -> Result<T, SvcError> {
+        self.entry(volume).await?;
+        Err(SvcError::DrUnimplemented {
+            vol_id: volume.to_string(),
+            operation: operation.to_string(),
+        })
+    }
+
     /// Disabling replication marks the entry rather than removing it: the relationship's
     /// objects are shared with the peer, so they are purged only once both ends have let
     /// go of it, and the entry is what says this end has.
@@ -508,6 +521,30 @@ impl DrOperations for Service {
 
     async fn point(&self, req: &GetDrPoint, _ctx: Option<Context>) -> Result<DrPoint, ReplyError> {
         Ok(self.point(req).await?)
+    }
+
+    async fn promote_volume(
+        &self,
+        req: &PromoteDrVolume,
+        _ctx: Option<Context>,
+    ) -> Result<DrVolumeEntry, ReplyError> {
+        Ok(self.unimplemented(&req.volume, "promote").await?)
+    }
+
+    async fn demote_volume(
+        &self,
+        req: &DemoteDrVolume,
+        _ctx: Option<Context>,
+    ) -> Result<DrVolumeEntry, ReplyError> {
+        Ok(self.unimplemented(&req.volume, "demote").await?)
+    }
+
+    async fn resync_volume(
+        &self,
+        req: &ResyncDrVolume,
+        _ctx: Option<Context>,
+    ) -> Result<DrResyncStatus, ReplyError> {
+        Ok(self.unimplemented(&req.volume, "resync").await?)
     }
 }
 

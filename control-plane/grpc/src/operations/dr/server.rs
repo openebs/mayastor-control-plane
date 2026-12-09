@@ -2,7 +2,7 @@ use crate::{
     dr,
     dr::{
         cluster_pair_reply, cluster_pairs_reply, dr_grpc_server, point_reply, points_reply,
-        volume_reply, volumes_reply,
+        resync_volume_reply, volume_reply, volumes_reply,
     },
     operations::dr::traits::{volume_id, DrOperations},
 };
@@ -10,8 +10,8 @@ use std::sync::Arc;
 use stor_port::{
     transport_api::ReplyError,
     types::v0::transport::{
-        DestroyDrClusterPair, DisableDrVolume, DrVolume, GetDrClusterPair, GetDrPoint, GetDrVolume,
-        ListDrPoints,
+        DemoteDrVolume, DestroyDrClusterPair, DisableDrVolume, DrVolume, GetDrClusterPair,
+        GetDrPoint, GetDrVolume, ListDrPoints, PromoteDrVolume, ResyncDrVolume,
     },
 };
 use tonic::Response;
@@ -215,5 +215,65 @@ impl dr_grpc_server::DrGrpc for DrServer {
             Err(error) => point_reply::Reply::Error(error.into()),
         };
         Ok(Response::new(dr::PointReply { reply: Some(reply) }))
+    }
+
+    async fn promote_volume(
+        &self,
+        request: tonic::Request<dr::PromoteVolumeRequest>,
+    ) -> Result<tonic::Response<dr::VolumeReply>, tonic::Status> {
+        let request = request.into_inner();
+        let result = match volume_id("volume", &request.volume) {
+            Ok(volume) => {
+                let req = PromoteDrVolume {
+                    volume,
+                    force: request.force,
+                };
+                self.service.promote_volume(&req, None).await
+            }
+            Err(error) => Err(error),
+        };
+        Ok(Response::new(volume_reply(result)))
+    }
+
+    async fn demote_volume(
+        &self,
+        request: tonic::Request<dr::DemoteVolumeRequest>,
+    ) -> Result<tonic::Response<dr::VolumeReply>, tonic::Status> {
+        let request = request.into_inner();
+        let result = match volume_id("volume", &request.volume) {
+            Ok(volume) => {
+                let req = DemoteDrVolume {
+                    volume,
+                    force: request.force,
+                };
+                self.service.demote_volume(&req, None).await
+            }
+            Err(error) => Err(error),
+        };
+        Ok(Response::new(volume_reply(result)))
+    }
+
+    async fn resync_volume(
+        &self,
+        request: tonic::Request<dr::ResyncVolumeRequest>,
+    ) -> Result<tonic::Response<dr::ResyncVolumeReply>, tonic::Status> {
+        let request = request.into_inner();
+        let result = match volume_id("volume", &request.volume) {
+            Ok(volume) => {
+                let req = ResyncDrVolume {
+                    volume,
+                    force: request.force,
+                };
+                self.service.resync_volume(&req, None).await
+            }
+            Err(error) => Err(error),
+        };
+        let reply = match result {
+            Ok(resync) => resync_volume_reply::Reply::Resync(dr::ResyncStatus {
+                ready: resync.ready,
+            }),
+            Err(error) => resync_volume_reply::Reply::Error(error.into()),
+        };
+        Ok(Response::new(dr::ResyncVolumeReply { reply: Some(reply) }))
     }
 }

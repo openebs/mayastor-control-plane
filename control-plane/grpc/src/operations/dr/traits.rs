@@ -4,10 +4,11 @@ use std::time::{Duration, SystemTime};
 use stor_port::{
     transport_api::{ReplyError, ResourceKind},
     types::v0::transport::{
-        CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrClusterPairs,
-        DrId, DrPitId, DrPitMark, DrPoint, DrPoints, DrPolicy, DrReport, DrRole, DrS3Credentials,
-        DrS3Keys, DrS3Transport, DrState, DrTransport, DrVolume, DrVolumeObserved, DrVolumes,
-        EnableDrVolume, GetDrClusterPair, GetDrPoint, GetDrVolume, ListDrPoints, VolumeId,
+        CreateDrClusterPair, DemoteDrVolume, DestroyDrClusterPair, DisableDrVolume, DrClusterPair,
+        DrClusterPairs, DrId, DrPitId, DrPitMark, DrPoint, DrPoints, DrPolicy, DrReport,
+        DrResyncStatus, DrRole, DrS3Credentials, DrS3Keys, DrS3Transport, DrState, DrTransport,
+        DrVolume, DrVolumeObserved, DrVolumes, EnableDrVolume, GetDrClusterPair, GetDrPoint,
+        GetDrVolume, ListDrPoints, PromoteDrVolume, ResyncDrVolume, VolumeId,
     },
 };
 
@@ -67,6 +68,28 @@ pub trait DrOperations: Send + Sync {
     ) -> Result<DrPoints, ReplyError>;
     /// Fetch one of a volume's committed recovery points.
     async fn point(&self, req: &GetDrPoint, ctx: Option<Context>) -> Result<DrPoint, ReplyError>;
+    /// Make a volume the source of its relationship.
+    ///
+    /// Answers `Unavailable` while it is not ready to, and `FailedPrecondition` only when
+    /// it never will be without `force`.
+    async fn promote_volume(
+        &self,
+        req: &PromoteDrVolume,
+        ctx: Option<Context>,
+    ) -> Result<DrVolume, ReplyError>;
+    /// Make a volume the destination of its relationship, with the same two answers as
+    /// promoting.
+    async fn demote_volume(
+        &self,
+        req: &DemoteDrVolume,
+        ctx: Option<Context>,
+    ) -> Result<DrVolume, ReplyError>;
+    /// Bring a diverged destination back in line, and say whether it is.
+    async fn resync_volume(
+        &self,
+        req: &ResyncDrVolume,
+        ctx: Option<Context>,
+    ) -> Result<DrResyncStatus, ReplyError>;
 }
 
 // ---- transport -> grpc -------------------------------------------------------------------

@@ -165,6 +165,24 @@ pub enum SvcError {
     DrVolumeNotFound { vol_id: String },
     #[snafu(display("Dr volume '{vol_id}' has no committed point {seq}"))]
     DrPointNotFound { vol_id: String, seq: u64 },
+    /// A dr operation that cannot go ahead yet and will be able to: asked again, it may.
+    #[snafu(display("Dr volume '{vol_id}' cannot {operation} yet: {reason}"))]
+    DrNotReady {
+        vol_id: String,
+        operation: String,
+        reason: String,
+    },
+    /// A dr operation that cannot go ahead without `force`, ever: what it would lose has
+    /// to be accepted by whoever asked. The only failed precondition a dr operation
+    /// answers with, since csi-addons retries one with `force` of its own accord.
+    #[snafu(display("Dr volume '{vol_id}' cannot {operation} without force: {reason}"))]
+    DrForceRequired {
+        vol_id: String,
+        operation: String,
+        reason: String,
+    },
+    #[snafu(display("Dr volume '{vol_id}' cannot {operation}: not implemented yet"))]
+    DrUnimplemented { vol_id: String, operation: String },
     #[snafu(display("Invalid dr volume: {error}"))]
     InvalidDrVolume { error: String },
     #[snafu(display("Dr cluster pair '{pair}' store: {error}"))]
@@ -569,6 +587,9 @@ impl SvcError {
             Self::InvalidDrClusterPair { .. } => tonic::Code::InvalidArgument,
             Self::DrVolumeNotFound { .. } => tonic::Code::NotFound,
             Self::DrPointNotFound { .. } => tonic::Code::NotFound,
+            Self::DrNotReady { .. } => tonic::Code::Unavailable,
+            Self::DrForceRequired { .. } => tonic::Code::FailedPrecondition,
+            Self::DrUnimplemented { .. } => tonic::Code::Unimplemented,
             Self::InvalidDrVolume { .. } => tonic::Code::InvalidArgument,
             Self::DrStore { transient, .. } => match transient {
                 true => tonic::Code::Unavailable,
@@ -930,6 +951,24 @@ impl From<SvcError> for ReplyError {
             },
             SvcError::DrVolumeNotFound { .. } | SvcError::DrPointNotFound { .. } => ReplyError {
                 kind: ReplyErrorKind::NotFound,
+                resource: ResourceKind::DrVolume,
+                source,
+                extra,
+            },
+            SvcError::DrNotReady { .. } => ReplyError {
+                kind: ReplyErrorKind::Unavailable,
+                resource: ResourceKind::DrVolume,
+                source,
+                extra,
+            },
+            SvcError::DrForceRequired { .. } => ReplyError {
+                kind: ReplyErrorKind::FailedPrecondition,
+                resource: ResourceKind::DrVolume,
+                source,
+                extra,
+            },
+            SvcError::DrUnimplemented { .. } => ReplyError {
+                kind: ReplyErrorKind::Unimplemented,
                 resource: ResourceKind::DrVolume,
                 source,
                 extra,
@@ -1618,4 +1657,39 @@ pub enum NotEnough {
     OfNodes { have: u64, need: u64 },
     #[snafu(display("Not enough free space in the pool"))]
     PoolFree {},
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// csi-addons retries a failed precondition on promote with `force` of its own
+    /// accord, so "not yet" must never be answered as one.
+    #[test]
+    fn dr_not_yet_is_not_a_failed_precondition() {
+        let not_ready = || SvcError::DrNotReady {
+            vol_id: "volume".to_string(),
+            operation: "promote".to_string(),
+            reason: "the peer has not drained".to_string(),
+        };
+        assert_eq!(not_ready().tonic_code(), tonic::Code::Unavailable);
+        assert_eq!(
+            ReplyError::from(not_ready()).kind,
+            ReplyErrorKind::Unavailable
+        );
+
+        let force_required = || SvcError::DrForceRequired {
+            vol_id: "volume".to_string(),
+            operation: "promote".to_string(),
+            reason: "the peer's newest point cannot be reached".to_string(),
+        };
+        assert_eq!(
+            force_required().tonic_code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            ReplyError::from(force_required()).kind,
+            ReplyErrorKind::FailedPrecondition
+        );
+    }
 }

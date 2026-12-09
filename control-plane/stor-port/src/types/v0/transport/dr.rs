@@ -424,3 +424,44 @@ pub struct DrPoint {
     /// The replica snapshot actually read.
     pub replica_snapshot: uuid::Uuid,
 }
+
+/// Make a volume the source of its relationship.
+///
+/// Declarative, as everything a csi-addons reconciler sends is: promoting a volume that is
+/// already the source converges rather than failing.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub struct PromoteDrVolume {
+    /// The volume to promote.
+    pub volume: VolumeId,
+    /// Promote even though the peer's newest point cannot be reached, accepting the loss
+    /// of whatever it held that this side never applied.
+    pub force: bool,
+}
+
+/// Make a volume the destination of its relationship. Declarative, as promoting is.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub struct DemoteDrVolume {
+    /// The volume to demote.
+    pub volume: VolumeId,
+    /// Demote even though this side's newest points have not reached the store.
+    pub force: bool,
+}
+
+/// Bring a destination that diverged back in line with its source, and say whether it is.
+///
+/// Sent on every reconcile by csi-addons, so it is a poll as much as a request: it answers
+/// `ready` rather than waiting for the resync to finish.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub struct ResyncDrVolume {
+    /// The volume to resync.
+    pub volume: VolumeId,
+    /// Discard this side's un-replicated writes to do it.
+    pub force: bool,
+}
+
+/// Where a resync stands.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DrResyncStatus {
+    /// Whether the volume is back in line with its source.
+    pub ready: bool,
+}

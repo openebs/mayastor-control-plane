@@ -3,7 +3,7 @@ use crate::{
     dr,
     dr::{
         cluster_pair_reply, cluster_pairs_reply, dr_grpc_client, point_reply, points_reply,
-        volume_reply, volumes_reply, ProbeRequest,
+        resync_volume_reply, volume_reply, volumes_reply, ProbeRequest,
     },
     operations::dr::traits::DrOperations,
 };
@@ -11,9 +11,9 @@ use std::{ops::Deref, time::Duration};
 use stor_port::{
     transport_api::{ReplyError, ResourceKind, TimeoutOptions},
     types::v0::transport::{
-        CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrClusterPairs,
-        DrPoint, DrPoints, DrVolume, DrVolumes, EnableDrVolume, GetDrClusterPair, GetDrPoint,
-        GetDrVolume, ListDrPoints,
+        CreateDrClusterPair, DemoteDrVolume, DestroyDrClusterPair, DisableDrVolume, DrClusterPair,
+        DrClusterPairs, DrPoint, DrPoints, DrResyncStatus, DrVolume, DrVolumes, EnableDrVolume,
+        GetDrClusterPair, GetDrPoint, GetDrVolume, ListDrPoints, PromoteDrVolume, ResyncDrVolume,
     },
 };
 use tonic::transport::Uri;
@@ -263,6 +263,63 @@ impl DrOperations for DrClient {
         match reply.reply {
             Some(point_reply::Reply::Point(point)) => point.try_into(),
             Some(point_reply::Reply::Error(error)) => Err(error.into()),
+            None => Err(ReplyError::invalid_response(ResourceKind::DrVolume)),
+        }
+    }
+
+    #[tracing::instrument(name = "DrClient::promote_volume", level = "debug", skip(self), err)]
+    async fn promote_volume(
+        &self,
+        req: &PromoteDrVolume,
+        _ctx: Option<Context>,
+    ) -> Result<DrVolume, ReplyError> {
+        let reply = self
+            .client()
+            .promote_volume(dr::PromoteVolumeRequest {
+                volume: req.volume.to_string(),
+                force: req.force,
+            })
+            .await?
+            .into_inner();
+        volume(reply)
+    }
+
+    #[tracing::instrument(name = "DrClient::demote_volume", level = "debug", skip(self), err)]
+    async fn demote_volume(
+        &self,
+        req: &DemoteDrVolume,
+        _ctx: Option<Context>,
+    ) -> Result<DrVolume, ReplyError> {
+        let reply = self
+            .client()
+            .demote_volume(dr::DemoteVolumeRequest {
+                volume: req.volume.to_string(),
+                force: req.force,
+            })
+            .await?
+            .into_inner();
+        volume(reply)
+    }
+
+    #[tracing::instrument(name = "DrClient::resync_volume", level = "debug", skip(self), err)]
+    async fn resync_volume(
+        &self,
+        req: &ResyncDrVolume,
+        _ctx: Option<Context>,
+    ) -> Result<DrResyncStatus, ReplyError> {
+        let reply = self
+            .client()
+            .resync_volume(dr::ResyncVolumeRequest {
+                volume: req.volume.to_string(),
+                force: req.force,
+            })
+            .await?
+            .into_inner();
+        match reply.reply {
+            Some(resync_volume_reply::Reply::Resync(resync)) => Ok(DrResyncStatus {
+                ready: resync.ready,
+            }),
+            Some(resync_volume_reply::Reply::Error(error)) => Err(error.into()),
             None => Err(ReplyError::invalid_response(ResourceKind::DrVolume)),
         }
     }
