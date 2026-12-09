@@ -1,11 +1,13 @@
 use crate::{common, context::Context, dr};
-use std::time::Duration;
+use chrono::{DateTime, Utc};
+use std::time::{Duration, SystemTime};
 use stor_port::{
     transport_api::{ReplyError, ResourceKind},
     types::v0::transport::{
         CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrClusterPairs,
-        DrId, DrPolicy, DrRole, DrS3Credentials, DrS3Keys, DrS3Transport, DrTransport, DrVolume,
-        DrVolumes, EnableDrVolume, GetDrClusterPair, GetDrVolume, VolumeId,
+        DrId, DrPitMark, DrPolicy, DrReport, DrRole, DrS3Credentials, DrS3Keys, DrS3Transport,
+        DrState, DrTransport, DrVolume, DrVolumeObserved, DrVolumes, EnableDrVolume,
+        GetDrClusterPair, GetDrVolume, VolumeId,
     },
 };
 
@@ -316,6 +318,7 @@ impl From<DrVolume> for dr::Volume {
             role: dr::Role::from(src.role) as i32,
             policy: Some(src.policy.into()),
             status: common::SpecStatus::from(&src.status) as i32,
+            observed: Some(src.observed.into()),
         }
     }
 }
@@ -343,6 +346,16 @@ impl TryFrom<dr::Volume> for DrVolume {
                     )
                 })?
                 .into(),
+            // An agent from before entries were observed sends none: nothing is known of
+            // how the volume stands, which is not the same as a malformed entry.
+            observed: match src.observed {
+                Some(observed) => observed.try_into()?,
+                None => DrVolumeObserved {
+                    state: DrState::Unknown,
+                    side: Default::default(),
+                    report: DrReport::default(),
+                },
+            },
         })
     }
 }
@@ -379,6 +392,132 @@ impl TryFrom<dr::EnableVolumeRequest> for EnableDrVolume {
             pair: src.pair.into(),
             role: role(src.role)?,
             policy: policy(src.policy)?,
+        })
+    }
+}
+
+// ---- what the loops report ---------------------------------------------------------------
+
+fn timestamp(src: DateTime<Utc>) -> prost_types::Timestamp {
+    SystemTime::from(src).into()
+}
+
+/// A timestamp off the wire, which has to be stated and has to be one.
+fn timestamp_from(
+    field: &str,
+    src: Option<prost_types::Timestamp>,
+) -> Result<DateTime<Utc>, ReplyError> {
+    let src = src.ok_or_else(|| ReplyError::missing_argument(ResourceKind::DrVolume, field))?;
+    SystemTime::try_from(src).map(Into::into).map_err(|error| {
+        ReplyError::invalid_argument(ResourceKind::DrVolume, field, error.to_string())
+    })
+}
+
+impl From<DrState> for dr::State {
+    fn from(src: DrState) -> Self {
+        match src {
+            DrState::Enabling => Self::Enabling,
+            DrState::InSync => Self::InSync,
+            DrState::Degraded => Self::Degraded,
+            DrState::Resyncing => Self::Resyncing,
+            DrState::Unknown => Self::Unknown,
+            DrState::Disabled => Self::Disabled,
+        }
+    }
+}
+
+/// A state off the wire. One this side does not know is a newer agent's, and the honest
+/// reading of it here is that the state is not known - never that it is in sync.
+fn state(src: i32) -> DrState {
+    match dr::State::try_from(src) {
+        Ok(dr::State::Enabling) => DrState::Enabling,
+        Ok(dr::State::InSync) => DrState::InSync,
+        Ok(dr::State::Degraded) => DrState::Degraded,
+        Ok(dr::State::Resyncing) => DrState::Resyncing,
+        Ok(dr::State::Disabled) => DrState::Disabled,
+        Ok(dr::State::Unknown) | Err(_) => DrState::Unknown,
+    }
+}
+
+impl From<DrPitMark> for dr::PitMark {
+    fn from(src: DrPitMark) -> Self {
+        Self {
+            seq: src.seq,
+            at: Some(timestamp(src.at)),
+        }
+    }
+}
+
+fn pit_mark(field: &str, src: dr::PitMark) -> Result<DrPitMark, ReplyError> {
+    Ok(DrPitMark {
+        seq: src.seq,
+        at: timestamp_from(&format!("{field}.at"), src.at)?,
+    })
+}
+
+impl From<DrReport> for dr::Report {
+    fn from(src: DrReport) -> Self {
+        Self {
+            last_uploaded: src.last_uploaded.map(Into::into),
+            last_applied: src.last_applied.map(Into::into),
+            peer_uid: src.peer_uid.map(|uid| uid.to_string()),
+            reported_at: src.reported_at.map(timestamp),
+            lag: src.lag.map(duration),
+            interval: src.interval.map(duration),
+            reason: src.reason,
+        }
+    }
+}
+
+impl TryFrom<dr::Report> for DrReport {
+    type Error = ReplyError;
+    fn try_from(src: dr::Report) -> Result<Self, Self::Error> {
+        let optional_duration = |field: &str, src: Option<prost_types::Duration>| {
+            src.map(|src| duration_from(field, Some(src))).transpose()
+        };
+        Ok(Self {
+            last_uploaded: src
+                .last_uploaded
+                .map(|mark| pit_mark("last_uploaded", mark))
+                .transpose()?,
+            last_applied: src
+                .last_applied
+                .map(|mark| pit_mark("last_applied", mark))
+                .transpose()?,
+            peer_uid: src.peer_uid.map(Into::into),
+            reported_at: src
+                .reported_at
+                .map(|at| timestamp_from("reported_at", Some(at)))
+                .transpose()?,
+            lag: optional_duration("lag", src.lag)?,
+            interval: optional_duration("interval", src.interval)?,
+            reason: src.reason,
+        })
+    }
+}
+
+impl From<DrVolumeObserved> for dr::Observed {
+    fn from(src: DrVolumeObserved) -> Self {
+        Self {
+            state: dr::State::from(src.state) as i32,
+            side: src.side.to_string(),
+            report: Some(src.report.into()),
+        }
+    }
+}
+
+impl TryFrom<dr::Observed> for DrVolumeObserved {
+    type Error = ReplyError;
+    fn try_from(src: dr::Observed) -> Result<Self, Self::Error> {
+        Ok(Self {
+            state: state(src.state),
+            side: src.side.into(),
+            // Nothing reported is an empty report, not a malformed one.
+            report: src
+                .report
+                .map(TryInto::try_into)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }

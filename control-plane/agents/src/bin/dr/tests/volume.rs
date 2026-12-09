@@ -9,8 +9,8 @@ use stor_port::types::v0::{
     openapi::models,
     store::SpecStatus,
     transport::{
-        DestroyDrClusterPair, DisableDrVolume, DrPolicy, DrRole, EnableDrVolume, Filter,
-        GetDrVolume, VolumeId,
+        DestroyDrClusterPair, DisableDrVolume, DrPolicy, DrReport, DrRole, DrState, EnableDrVolume,
+        Filter, GetDrVolume, VolumeId,
     },
 };
 
@@ -129,6 +129,11 @@ async fn dr_volume() {
     assert_eq!(source.source_volume, id(SOURCE));
     assert_eq!(source.target_volume, Some(id(SOURCE)));
     assert_eq!(source.status, SpecStatus::Created(()));
+    // Nothing has reported yet, so the peer has applied nothing: enabling, not degraded.
+    // The side is the pair's.
+    assert_eq!(source.observed.state, DrState::Enabling);
+    assert_eq!(source.observed.side.as_str(), "east");
+    assert_eq!(source.observed.report, DrReport::default());
 
     // What the peer finds of it is in the bucket, under the relationship and this side:
     // who this side is, the volume, and its geometry - and a state with nothing done yet.
@@ -219,6 +224,9 @@ async fn dr_volume() {
     assert_eq!(rested.dr.to_string(), SOURCE);
     assert_eq!(rested.policy.schedule, "5m");
     assert_eq!(rested.status, models::SpecStatus::Created);
+    assert_eq!(rested.observed.state, models::DrState::Enabling);
+    assert_eq!(rested.observed.side, "east");
+    assert_eq!(rested.observed.report, models::DrReport::default());
     // And takes a put in the same terms.
     let body = models::EnableDrVolumeBody::new_all(
         "dr-west",
@@ -243,6 +251,8 @@ async fn dr_volume() {
     dr.disable_volume(&disable, None).await.unwrap();
     let deleting = dr.get_volume(&get, None).await.unwrap();
     assert_eq!(deleting.status, SpecStatus::Deleting);
+    // And it reads as disabled, not as still enabling.
+    assert_eq!(deleting.observed.state, DrState::Disabled);
     // Repeating it converges.
     dr.disable_volume(&disable, None).await.unwrap();
     // Enabling it again would resume a relationship being torn down.

@@ -3155,6 +3155,8 @@ components:
             it was disabled and the relationship is waiting to be purged.
           allOf:
             - $ref: '#/components/schemas/SpecStatus'
+        observed:
+          $ref: '#/components/schemas/DrVolumeObserved'
       required:
         - volume
         - dr
@@ -3163,6 +3165,99 @@ components:
         - role
         - policy
         - status
+        - observed
+    DrState:
+      description: |-
+        Where a volume's replication stands, derived from its entry whenever it is read.
+        `Enabling` until the destination has applied anything, including when it has never
+        reported; `InSync` while the lag is within the schedule; `Degraded` past it;
+        `Unknown` when the report is more than two schedules old or does not carry a lag.
+        `Disabled` once replication was disabled and the relationship is waiting to be
+        purged, whatever was last reported. `Resyncing` is reserved. A state this client
+        does not know should be read as `Unknown`, never as `InSync`.
+      type: string
+      enum:
+        - Enabling
+        - InSync
+        - Degraded
+        - Resyncing
+        - Unknown
+        - Disabled
+    DrPitMark:
+      description: A recovery point, and when it got where it is - committed, or applied.
+      type: object
+      properties:
+        seq:
+          description: The point's sequence under the side that wrote it.
+          type: integer
+          format: int64
+          minimum: 0
+        at:
+          description: When it was committed or applied (UTC).
+          type: string
+          format: date-time
+      required:
+        - seq
+        - at
+    DrReport:
+      description: |-
+        What the replication loops report back after every round, including those that move
+        nothing. Written by the loops, never through this api, and empty until the first
+        round has reported.
+      type: object
+      properties:
+        lastUploaded:
+          description: The newest point the source committed.
+          allOf:
+            - $ref: '#/components/schemas/DrPitMark'
+        lastApplied:
+          description: |-
+            The newest point the destination has converged to, as the destination itself
+            reported it.
+          allOf:
+            - $ref: '#/components/schemas/DrPitMark'
+        peerUid:
+          description: The peer cluster's identity, learned once it has joined.
+          allOf:
+            - $ref: '#/components/schemas/DrClusterUid'
+        reportedAt:
+          description: |-
+            When the peer's progress was last observed (UTC). What tells a stale report from
+            a destination that is caught up.
+          type: string
+          format: date-time
+        lag:
+          description: |-
+            How far the destination is behind (humantime): when the source committed its
+            newest point, less when the destination last applied one. Absent when it could
+            not be measured.
+          type: string
+          example: 3m 12s
+        interval:
+          description: The interval between points actually achieved (humantime).
+          type: string
+          example: 18m 4s
+        reason:
+          description: Why the volume is where it is, when its state does not say.
+          type: string
+    DrVolumeObserved:
+      description: How a volume's replication stands.
+      type: object
+      properties:
+        state:
+          $ref: '#/components/schemas/DrState'
+        side:
+          description: |-
+            The end of the relationship this volume holds: its pair's `cluster`. Derived,
+            not set.
+          allOf:
+            - $ref: '#/components/schemas/DrClusterId'
+        report:
+          $ref: '#/components/schemas/DrReport'
+      required:
+        - state
+        - side
+        - report
     EnableDrVolumeBody:
       description: Terms of a volume's replication. The volume and the pair must exist.
       type: object

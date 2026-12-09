@@ -1,10 +1,11 @@
 use crate::types::v0::{
     store::SpecStatus,
     transport::{
-        DrClusterId, DrClusterUid, DrId, DrPairId, DrPolicy, DrRole, DrTransport,
-        DrVolume as DrVolumeEntry, VolumeId,
+        DrClusterId, DrClusterUid, DrId, DrPairId, DrPolicy, DrReport, DrRole, DrState,
+        DrTransport, DrVolume as DrVolumeEntry, DrVolumeObserved, VolumeId,
     },
 };
+use chrono::{DateTime, Utc};
 use pstor::{ApiVersion, ObjectKey, StorableObject, StorableObjectType};
 use serde::{Deserialize, Serialize};
 
@@ -143,12 +144,55 @@ pub type DrVolumeSpecStatus = SpecStatus<()>;
 pub struct DrVolume {
     /// The intent.
     pub spec: DrVolumeSpec,
+    /// What the loops last reported. Empty until they have, and in an entry written by an
+    /// agent from before there was one.
+    #[serde(default)]
+    pub report: DrReport,
 }
 
 impl DrVolume {
+    /// A new entry, with nothing reported yet.
+    pub fn new(spec: DrVolumeSpec) -> Self {
+        Self {
+            spec,
+            report: DrReport::default(),
+        }
+    }
+
     /// The volume this entry protects.
     pub fn volume(&self) -> &VolumeId {
         &self.spec.volume
+    }
+
+    /// The entry as the api reports it at `now`, for a volume holding the `side` end of
+    /// its relationship.
+    ///
+    /// The side is its pair's, so it is the caller's to supply; the state is derived from
+    /// the report here, so it is never older than the report it comes from. An entry that
+    /// was disabled is `Disabled` whatever it last reported.
+    pub fn observe(self, side: DrClusterId, now: DateTime<Utc>) -> DrVolumeEntry {
+        let Self { spec, report } = self;
+        let state = match spec.status {
+            SpecStatus::Creating | SpecStatus::Created(_) => {
+                report.state(spec.policy.schedule, now)
+            }
+            SpecStatus::Deleting | SpecStatus::Purging | SpecStatus::Deleted => DrState::Disabled,
+        };
+        DrVolumeEntry {
+            observed: DrVolumeObserved {
+                state,
+                side,
+                report,
+            },
+            volume: spec.volume,
+            dr: spec.dr,
+            pair: spec.pair,
+            source_volume: spec.source_volume,
+            target_volume: spec.target_volume,
+            role: spec.role,
+            policy: spec.policy,
+            status: spec.status,
+        }
     }
 }
 
@@ -211,26 +255,10 @@ impl DrVolumeSpec {
     }
 }
 
-impl From<DrVolume> for DrVolumeEntry {
-    fn from(src: DrVolume) -> Self {
-        let spec = src.spec;
-        Self {
-            volume: spec.volume,
-            dr: spec.dr,
-            pair: spec.pair,
-            source_volume: spec.source_volume,
-            target_volume: spec.target_volume,
-            role: spec.role,
-            policy: spec.policy,
-            status: spec.status,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::v0::transport::DrS3Transport;
+    use crate::types::v0::transport::{DrPitMark, DrS3Transport};
 
     fn pair() -> DrClusterPairSpec {
         DrClusterPairSpec::new(
@@ -278,14 +306,12 @@ mod tests {
     }
 
     fn volume(role: DrRole) -> DrVolume {
-        DrVolume {
-            spec: DrVolumeSpec::new(
-                VolumeId::try_from(VOLUME).unwrap(),
-                "dr-west".into(),
-                role,
-                policy(),
-            ),
-        }
+        DrVolume::new(DrVolumeSpec::new(
+            VolumeId::try_from(VOLUME).unwrap(),
+            "dr-west".into(),
+            role,
+            policy(),
+        ))
     }
 
     #[test]
@@ -319,6 +345,92 @@ mod tests {
                 Some(VOLUME)
             );
         }
+    }
+
+    #[test]
+    fn an_entry_from_before_reports_reads_as_unreported() {
+        let entry = volume(DrRole::Source);
+        let mut json = serde_json::to_value(&entry).unwrap();
+        json.as_object_mut().unwrap().remove("report");
+        let back: DrVolume = serde_json::from_value(json).unwrap();
+        assert_eq!(back.report, DrReport::default());
+        assert_eq!(back, entry);
+    }
+
+    #[test]
+    fn the_side_and_the_state_are_derived_when_read() {
+        let now = Utc::now();
+        let entry = volume(DrRole::Source).observe("east".into(), now);
+        assert_eq!(entry.observed.side.as_str(), "east");
+        assert_eq!(entry.observed.state, DrState::Enabling);
+        assert_eq!(entry.observed.report, DrReport::default());
+
+        // Once disabled it is that, whatever it last reported: here, in sync.
+        let mut disabled = volume(DrRole::Source);
+        disabled.report = DrReport {
+            last_applied: Some(DrPitMark { seq: 1, at: now }),
+            reported_at: Some(now),
+            lag: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        let replicating = disabled.clone().observe("east".into(), now);
+        assert_eq!(replicating.observed.state, DrState::InSync);
+        disabled.spec.status = DrVolumeSpecStatus::Deleting;
+        let entry = disabled.observe("east".into(), now);
+        assert_eq!(entry.observed.state, DrState::Disabled);
+    }
+
+    #[test]
+    fn the_state_follows_the_lag_while_the_report_is_fresh() {
+        let schedule = policy().schedule;
+        let now = Utc::now();
+        let minutes = |m: i64| chrono::Duration::minutes(m);
+        let applied = DrPitMark {
+            seq: 41,
+            at: now - minutes(5),
+        };
+        let report = |lag: Option<u64>, reported: Option<DateTime<Utc>>| DrReport {
+            last_applied: Some(applied),
+            reported_at: reported,
+            lag: lag.map(|m| std::time::Duration::from_secs(m * 60)),
+            ..Default::default()
+        };
+        let state = |report: DrReport| report.state(schedule, now);
+
+        // Nothing applied is enabling, whatever else is known: a destination that was
+        // never there is not one that fell behind.
+        let never = DrReport {
+            reported_at: Some(now),
+            lag: Some(schedule * 10),
+            ..Default::default()
+        };
+        assert_eq!(state(never), DrState::Enabling);
+
+        // Within the schedule, and past it.
+        assert_eq!(state(report(Some(3), Some(now))), DrState::InSync);
+        assert_eq!(state(report(Some(15), Some(now))), DrState::InSync);
+        assert_eq!(state(report(Some(16), Some(now))), DrState::Degraded);
+
+        // A lag nobody could measure is not a small one.
+        assert_eq!(state(report(None, Some(now))), DrState::Unknown);
+
+        // A report that stopped arriving ages out of InSync on its own: a round missed
+        // and the next one late.
+        assert_eq!(
+            state(report(Some(3), Some(now - minutes(30)))),
+            DrState::InSync
+        );
+        assert_eq!(
+            state(report(Some(3), Some(now - minutes(31)))),
+            DrState::Unknown
+        );
+        assert_eq!(state(report(Some(3), None)), DrState::Unknown);
+
+        // A peer clock ahead of ours is not stale.
+        assert_eq!(
+            state(report(Some(3), Some(now + minutes(5)))),
+            DrState::InSync
+        );
     }
 
     #[test]
