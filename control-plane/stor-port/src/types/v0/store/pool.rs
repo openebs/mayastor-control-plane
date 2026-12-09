@@ -851,6 +851,7 @@ impl PoolSpec {
                 }
                 DrainPhase::PartiallyDrained => {
                     matches!(drain_state.phase, DrainPhase::Draining)
+                        || matches!(drain_state.phase, DrainPhase::PartiallyDrained)
                 }
                 DrainPhase::Drained => {
                     matches!(drain_state.phase, DrainPhase::Draining)
