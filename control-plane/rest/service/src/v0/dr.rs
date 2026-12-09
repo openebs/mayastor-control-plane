@@ -6,7 +6,8 @@ use stor_port::types::v0::{
     transport::{
         CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrPitMark,
         DrPolicy, DrReport, DrRole, DrS3Credentials, DrS3Keys, DrS3Transport, DrState, DrTransport,
-        DrVolume, DrVolumeObserved, EnableDrVolume, GetDrClusterPair, GetDrVolume,
+        DrVolume, DrVolumeObserved, EnableDrVolume, GetDrClusterPair, GetDrPoint, GetDrVolume,
+        ListDrPoints,
     },
 };
 
@@ -285,5 +286,48 @@ impl apis::actix_server::DisasterRecovery for RestApi {
             )
             .await?;
         Ok(volume_to_models(volume))
+    }
+
+    async fn get_dr_points(
+        Path(volume_id): Path<Uuid>,
+    ) -> Result<Vec<models::DrPitId>, RestError<RestJsonError>> {
+        let points = client()?
+            .points(
+                &ListDrPoints {
+                    volume: volume_id.into(),
+                },
+                None,
+            )
+            .await?;
+        Ok(points
+            .entries
+            .into_iter()
+            .map(|id| models::DrPitId::new_all(id.writer.to_string(), id.seq))
+            .collect())
+    }
+
+    async fn get_dr_point(
+        Path((volume_id, seq)): Path<(Uuid, u64)>,
+    ) -> Result<models::DrPoint, RestError<RestJsonError>> {
+        let point = client()?
+            .point(
+                &GetDrPoint {
+                    volume: volume_id.into(),
+                    seq,
+                },
+                None,
+            )
+            .await?;
+        Ok(models::DrPoint::new_all(
+            models::DrPitId::new_all(point.id.writer.to_string(), point.id.seq),
+            point.epoch,
+            point.volume_size,
+            point.chunk_size,
+            point.allocated,
+            point.changed,
+            point.carried,
+            point.snapshot,
+            point.replica_snapshot,
+        ))
     }
 }

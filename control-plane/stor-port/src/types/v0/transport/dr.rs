@@ -363,3 +363,64 @@ pub struct DrVolumeObserved {
     /// What the loops last reported.
     pub report: DrReport,
 }
+
+/// A recovery point's name: the side that wrote it, and its sequence there.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub struct DrPitId {
+    /// The end of the relationship that wrote it.
+    pub writer: DrClusterId,
+    /// Its sequence under that side.
+    pub seq: u64,
+}
+
+/// List a volume's recovery points: those of its relationship's source, which is this
+/// side on the source and the peer on the destination.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub struct ListDrPoints {
+    /// The volume whose relationship's points to list.
+    pub volume: VolumeId,
+}
+
+/// A volume's committed recovery points, oldest first.
+///
+/// Names only: one listing of the store, however many points there are. A point's header
+/// is a read of its own.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Default)]
+pub struct DrPoints {
+    /// The points.
+    pub entries: Vec<DrPitId>,
+}
+
+/// Fetch one of a volume's recovery points.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub struct GetDrPoint {
+    /// The volume whose relationship's point to fetch.
+    pub volume: VolumeId,
+    /// The point's sequence under the source.
+    pub seq: u64,
+}
+
+/// A recovery point's header: what it was taken from, and how much it holds. Not its
+/// chunk lists, which run to millions of entries on a large volume.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub struct DrPoint {
+    /// Its name.
+    pub id: DrPitId,
+    /// The writer's epoch when it committed the point.
+    pub epoch: u64,
+    /// The volume's size at this point.
+    pub volume_size: u64,
+    /// The writer's unit: every offset is a multiple of it.
+    pub chunk_size: u64,
+    /// Bytes the chunks its cycle changed cover.
+    pub allocated: u64,
+    /// How many chunks its cycle changed.
+    pub changed: u64,
+    /// How many chunks it carried forward from the point before: zero unless the
+    /// relationship uploads synthetic fulls.
+    pub carried: u64,
+    /// The volume snapshot it was taken from.
+    pub snapshot: uuid::Uuid,
+    /// The replica snapshot actually read.
+    pub replica_snapshot: uuid::Uuid,
+}
