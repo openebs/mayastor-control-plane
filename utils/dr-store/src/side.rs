@@ -351,7 +351,7 @@ pub(crate) async fn read<T: DeserializeOwned>(
 }
 
 /// The last segment of a listed prefix, which comes back with its trailing separator.
-fn last_segment(prefix: &str) -> &str {
+pub(crate) fn last_segment(prefix: &str) -> &str {
     let prefix = prefix.trim_end_matches('/');
     prefix.rsplit('/').next().unwrap_or(prefix)
 }
