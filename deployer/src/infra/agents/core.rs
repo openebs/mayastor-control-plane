@@ -57,6 +57,9 @@ impl ComponentAction for CoreAgent {
         if let Some(period) = &options.reconcile_idle_period {
             binary = binary.with_args(vec!["--reconcile-idle-period", &period.to_string()]);
         }
+        if let Some(multiplier) = &options.gc_period_multiplier {
+            binary = binary.with_args(vec!["--gc-period-multiplier", &multiplier.to_string()]);
+        }
         if let Some(twait) = &options.faulted_child_wait_period {
             binary = binary.with_args(vec!["--faulted-child-wait-period", &twait.to_string()]);
         }

@@ -156,6 +156,7 @@ impl Registry {
         store_lease_tll: std::time::Duration,
         reconcile_period: std::time::Duration,
         reconcile_idle_period: std::time::Duration,
+        gc_period_multiplier: u32,
         faulted_child_wait_period: Option<std::time::Duration>,
         pool_async_creat_tmo: std::time::Duration,
         disable_partial_rebuild: bool,
@@ -221,7 +222,7 @@ impl Registry {
                 pool_async_creat_tmo,
                 disable_partial_rebuild,
                 disable_target_acc,
-                reconciler: ReconcilerControl::new(),
+                reconciler: ReconcilerControl::new(gc_period_multiplier),
                 config: parking_lot::RwLock::new(
                     Self::get_config(&mut store, legacy_prefix_present)
                         .await

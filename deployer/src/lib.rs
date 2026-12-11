@@ -374,6 +374,11 @@ pub struct StartOptions {
     #[clap(long)]
     pub reconcile_idle_period: Option<humantime::Duration>,
 
+    /// Override the core agent's garbage collection period multiplier, ie: the garbage
+    /// collectors run once every this many reconcile periods.
+    #[clap(long)]
+    pub gc_period_multiplier: Option<u32>,
+
     /// Override the core agent's rebuild policy timed-wait setting.
     #[clap(long)]
     pub faulted_child_wait_period: Option<humantime::Duration>,
@@ -559,6 +564,11 @@ impl StartOptions {
     pub fn with_reconcile_period(mut self, busy: Duration, idle: Duration) -> Self {
         self.reconcile_period = Some(busy.into());
         self.reconcile_idle_period = Some(idle.into());
+        self
+    }
+    #[must_use]
+    pub fn with_gc_period_multiplier(mut self, multiplier: u32) -> Self {
+        self.gc_period_multiplier = Some(multiplier);
         self
     }
     #[must_use]

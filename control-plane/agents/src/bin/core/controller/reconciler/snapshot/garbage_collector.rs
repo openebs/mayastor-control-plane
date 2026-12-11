@@ -1,12 +1,12 @@
 use crate::{
     controller::{
-        reconciler::{poller::ReconcilerWorker, GarbageCollect},
+        reconciler::GarbageCollect,
         resources::{
             operations::{ResourceLifecycleWithLifetime, ResourcePruning},
             operations_helper::{OperationSequenceGuard, SpecOperationsHelper},
             OperationGuardArc,
         },
-        task_poller::{PollContext, PollResult, PollTimer, PollerState, TaskPoller},
+        task_poller::{PollContext, PollPeriods, PollResult, PollTimer, PollerState, TaskPoller},
     },
     volume::DestroyVolumeSnapshotRequest,
 };
@@ -19,9 +19,9 @@ pub(super) struct GarbageCollector {
 }
 impl GarbageCollector {
     /// Return a new `Self`.
-    pub(super) fn new() -> Self {
+    pub(super) fn new(gc_periods: PollPeriods) -> Self {
         Self {
-            counter: ReconcilerWorker::garbage_collection_period(),
+            counter: PollTimer::from(gc_periods),
         }
     }
 }

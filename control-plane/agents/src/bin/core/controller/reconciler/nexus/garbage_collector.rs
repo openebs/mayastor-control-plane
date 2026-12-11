@@ -1,11 +1,11 @@
 use crate::controller::{
-    reconciler::{poller::ReconcilerWorker, GarbageCollect, PollContext, TaskPoller},
+    reconciler::{GarbageCollect, PollContext, TaskPoller},
     resources::{
         operations::{ResourceLifecycle, ResourceOwnerUpdate},
         operations_helper::{OperationSequenceGuard, SpecOperationsHelper},
         OperationGuardArc, TraceSpan,
     },
-    task_poller::{PollEvent, PollResult, PollTimer, PollTriggerEvent, PollerState},
+    task_poller::{PollEvent, PollPeriods, PollResult, PollTimer, PollTriggerEvent, PollerState},
 };
 use stor_port::types::v0::{
     store::nexus::NexusSpec,
@@ -20,9 +20,9 @@ pub(super) struct GarbageCollector {
 }
 impl GarbageCollector {
     /// Return a new `Self`
-    pub(super) fn new() -> Self {
+    pub(super) fn new(gc_periods: PollPeriods) -> Self {
         Self {
-            counter: ReconcilerWorker::garbage_collection_period(),
+            counter: PollTimer::from(gc_periods),
         }
     }
 }

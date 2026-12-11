@@ -9,7 +9,7 @@ mod volume;
 
 pub(crate) use crate::controller::task_poller::PollTriggerEvent;
 use crate::controller::task_poller::{
-    squash_results, PollContext, PollEvent, PollResult, PollerState, TaskPoller,
+    squash_results, PollContext, PollEvent, PollPeriods, PollResult, PollerState, TaskPoller,
 };
 use poller::ReconcilerWorker;
 use std::fmt::Debug;
@@ -27,9 +27,9 @@ pub(crate) struct ReconcilerControl {
 }
 
 impl ReconcilerControl {
-    /// Return a new `Self`
-    pub(crate) fn new() -> Self {
-        let mut worker = ReconcilerWorker::new();
+    /// Return a new `Self` whose garbage collectors run every `gc_periods` reconcile periods.
+    pub(crate) fn new(gc_periods: PollPeriods) -> Self {
+        let mut worker = ReconcilerWorker::new(gc_periods);
         Self {
             event_channel: worker.take_event_channel(),
             shutdown_channel: worker.take_shutdown_channel(),

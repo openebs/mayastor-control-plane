@@ -45,6 +45,7 @@ async fn old_nexus_delete_after_vol_destroy() {
         .with_tmpfs_pool(POOL_SIZE_BYTES)
         .with_cache_period("100ms")
         .with_reconcile_period(reconcile_period, reconcile_period)
+        .with_options(|o| o.with_io_engine_delay(true).with_isolated_io_engine(true))
         .build()
         .await
         .unwrap();
@@ -218,7 +219,10 @@ async fn lazy_delete_shutdown_targets() {
         .with_tmpfs_pool(POOL_SIZE_BYTES)
         .with_cache_period("1s")
         .with_reconcile_period(Duration::from_secs(1), Duration::from_secs(1))
-        .with_req_timeouts(Duration::from_secs(1), Duration::from_secs(1))
+        .with_gc_period_multiplier(1)
+        .with_req_timeouts(Duration::from_secs(1), Duration::from_millis(1500))
+        // Interrupt mode may stall nvmf I/O with shutdown nexuses, making the rebuild and replica destroy time out.
+        .with_options(|o| o.with_io_engine_delay(true).with_isolated_io_engine(true))
         .build()
         .await
         .unwrap();
@@ -324,7 +328,25 @@ async fn lazy_delete_shutdown_targets() {
         .await
         .expect("failed to delete volume");
 
+    wait_till_replicas_deleted(&nx_cli).await;
+
     reshutdown(&cluster).await;
+}
+
+async fn wait_till_replicas_deleted(client: &impl RegistryOperations) {
+    let timeout = Duration::from_secs(3);
+    let start = std::time::Instant::now();
+    loop {
+        let specs = client.get_specs(&GetSpecs {}, None).await.unwrap();
+        if specs.replicas.is_empty() {
+            return;
+        }
+
+        if std::time::Instant::now() > (start + timeout) {
+            panic!("Timeout waiting for the replicas to be deleted");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn find_target(client: &impl RegistryOperations, target: &Nexus) -> Option<NexusSpec> {
@@ -345,7 +367,7 @@ pub(crate) async fn wait_till_target_deleted(client: &impl RegistryOperations, t
         if std::time::Instant::now() > (start + timeout) {
             panic!("Timeout waiting for the target to be deleted");
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 

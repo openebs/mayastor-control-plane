@@ -42,6 +42,10 @@ pub(crate) struct CliArgs {
     #[clap(long, default_value = "10s")]
     pub(crate) reconcile_period: humantime::Duration,
 
+    /// The garbage collectors run once every this many reconcile periods.
+    #[clap(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) gc_period_multiplier: u32,
+
     /// The duration for which the reconciler waits for the replica to
     /// be healthy again before attempting to online the faulted child.
     #[clap(long)]
@@ -354,6 +358,7 @@ async fn server(cli_args: CliArgs) -> anyhow::Result<()> {
         cli_args.store_lease_ttl.into(),
         cli_args.reconcile_period.into(),
         cli_args.reconcile_idle_period.into(),
+        cli_args.gc_period_multiplier,
         cli_args.faulted_child_wait_period.map(|t| t.into()),
         cli_args.pool_async_creat_tmo.into(),
         cli_args.disable_partial_rebuild,

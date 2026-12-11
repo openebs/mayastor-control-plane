@@ -1070,6 +1070,12 @@ impl ClusterBuilder {
         self.opts = self.opts.with_reconcile_period(busy, idle);
         self
     }
+    /// The garbage collectors run once every `multiplier` reconcile periods.
+    #[must_use]
+    pub fn with_gc_period_multiplier(mut self, multiplier: u32) -> Self {
+        self.opts = self.opts.with_gc_period_multiplier(multiplier);
+        self
+    }
     #[must_use]
     pub fn with_faulted_child_wait_period(mut self, twait: Duration) -> Self {
         self.opts = self.opts.with_faulted_child_wait_period(twait);
