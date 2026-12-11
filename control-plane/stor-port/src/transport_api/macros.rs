@@ -1,6 +1,6 @@
 /// Implement Message trait for the type `S` with the message id `I`.
 /// # Example
-/// ```
+/// ```ignore
 /// #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 /// struct DummyRequest {}
 /// impl_message!(DummyRequest, DummyId);

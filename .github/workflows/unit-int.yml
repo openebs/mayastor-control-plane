@@ -10,6 +10,9 @@ on:
         required: false
         description: "The fio_spdk image to use for the tests. If not provided, the default image will be used."
         type: string
+  push:
+    branches:
+      - ci-test
 
 env:
   CARGO_TERM_COLOR: always

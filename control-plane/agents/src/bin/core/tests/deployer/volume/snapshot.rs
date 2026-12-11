@@ -1,6 +1,6 @@
 #[cfg(target_arch = "x86_64")]
 use super::RECONCILE_TIMEOUT_SECS;
-use crate::volume::helpers::wait_node_online;
+use crate::deployer::volume::helpers::wait_node_online;
 use deployer_cluster::{Cluster, ClusterBuilder, FindVolumeRequest};
 use grpc::operations::{
     pool::traits::PoolOperations,

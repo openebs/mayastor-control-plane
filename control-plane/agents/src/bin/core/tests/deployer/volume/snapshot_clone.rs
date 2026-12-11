@@ -1,4 +1,4 @@
-use crate::pool::validate_vol_repl_cluster_size;
+use crate::deployer::pool::validate_vol_repl_cluster_size;
 use deployer_cluster::ClusterBuilder;
 use grpc::operations::{
     pool::traits::PoolOperations,

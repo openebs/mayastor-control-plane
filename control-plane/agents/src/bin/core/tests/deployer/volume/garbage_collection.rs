@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::RECONCILE_TIMEOUT_SECS;
-use crate::volume::helpers::volume_children;
+use crate::deployer::volume::helpers::volume_children;
 use deployer_cluster::{Cluster, ClusterBuilder};
 use grpc::operations::{
     nexus::traits::NexusOperations, node::traits::NodeOperations, volume::traits::VolumeOperations,
