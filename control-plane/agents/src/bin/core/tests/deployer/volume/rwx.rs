@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use crate::volume::helpers::wait_volume_target_node;
+use crate::deployer::volume::helpers::wait_volume_target_node;
 use deployer_cluster::{Cluster, ClusterBuilder, CsiNodeClient, FindVolumeRequest};
 use grpc::operations::volume::traits::VolumeOperations;
 use std::{collections::HashMap, time::Duration};

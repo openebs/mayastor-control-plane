@@ -76,7 +76,7 @@ impl crate::controller::io_engine::SnapshotRebuildApi for super::RpcClient {
 }
 
 #[cfg(test)]
-mod test {
+mod deployer {
     use crate::{
         controller::io_engine::{
             types::{CreateSnapRebuild, ListSnapRebuild, SnapshotRebuildStatus},
