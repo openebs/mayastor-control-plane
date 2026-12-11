@@ -4,9 +4,9 @@ use std::time::Duration;
 use stor_port::types::v0::{
     openapi::apis::Uuid,
     transport::{
-        CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrPolicy,
-        DrRole, DrS3Credentials, DrS3Keys, DrS3Transport, DrTransport, DrVolume, EnableDrVolume,
-        GetDrClusterPair, GetDrVolume,
+        CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrPitMark,
+        DrPolicy, DrReport, DrRole, DrS3Credentials, DrS3Keys, DrS3Transport, DrState, DrTransport,
+        DrVolume, DrVolumeObserved, EnableDrVolume, GetDrClusterPair, GetDrVolume,
     },
 };
 
@@ -128,8 +128,46 @@ fn role(src: models::DrRole) -> DrRole {
     }
 }
 
+fn state_to_models(src: DrState) -> models::DrState {
+    match src {
+        DrState::Enabling => models::DrState::Enabling,
+        DrState::InSync => models::DrState::InSync,
+        DrState::Degraded => models::DrState::Degraded,
+        DrState::Resyncing => models::DrState::Resyncing,
+        DrState::Unknown => models::DrState::Unknown,
+        DrState::Disabled => models::DrState::Disabled,
+    }
+}
+
+fn humantime(interval: Duration) -> String {
+    humantime::format_duration(interval).to_string()
+}
+
+fn pit_mark_to_models(src: DrPitMark) -> models::DrPitMark {
+    models::DrPitMark::new_all(src.seq, src.at.to_rfc3339())
+}
+
+fn report_to_models(src: DrReport) -> models::DrReport {
+    models::DrReport::new_all(
+        src.last_uploaded.map(pit_mark_to_models),
+        src.last_applied.map(pit_mark_to_models),
+        src.peer_uid.map(|uid| uid.to_string()),
+        src.reported_at.map(|at| at.to_rfc3339()),
+        src.lag.map(humantime),
+        src.interval.map(humantime),
+        src.reason,
+    )
+}
+
+fn observed_to_models(src: DrVolumeObserved) -> models::DrVolumeObserved {
+    models::DrVolumeObserved::new_all(
+        state_to_models(src.state),
+        src.side.to_string(),
+        report_to_models(src.report),
+    )
+}
+
 fn volume_to_models(src: DrVolume) -> models::DrVolume {
-    let humantime = |interval| humantime::format_duration(interval).to_string();
     models::DrVolume::new_all(
         src.volume,
         src.dr,
@@ -147,6 +185,7 @@ fn volume_to_models(src: DrVolume) -> models::DrVolume {
             src.policy.max_lag.map(humantime),
         ),
         models::SpecStatus::from(src.status),
+        observed_to_models(src.observed),
     )
 }
 

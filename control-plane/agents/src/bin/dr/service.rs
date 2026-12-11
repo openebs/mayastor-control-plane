@@ -1,5 +1,6 @@
 use crate::{bucket::Buckets, store::Store};
 use agents::errors::SvcError;
+use chrono::Utc;
 use grpc::{
     client::CoreClient,
     context::Context,
@@ -77,6 +78,15 @@ fn as_transport(spec: DrClusterPairSpec) -> DrClusterPair {
         peer: spec.peer,
         transport: spec.transport,
     }
+}
+
+/// An entry as the api reports it, now.
+///
+/// Its side is its pair's, which is always there: a pair is not destroyed while a volume
+/// names it.
+fn observe(entry: DrVolume, pairs: &HashMap<DrPairId, DrClusterPairSpec>) -> DrVolumeEntry {
+    let side = pairs.get(&entry.spec.pair).map(|pair| pair.cluster.clone());
+    entry.observe(side.unwrap_or_default(), Utc::now())
 }
 
 /// A volume entry's policy: every interval in it has to be one.
@@ -272,7 +282,7 @@ impl Service {
         // still knows about.
         self.store.put(&entry).await.map_err(SvcError::from)?;
         volumes.insert(req.volume.clone(), entry.clone());
-        Ok(entry.into())
+        Ok(observe(entry, &pairs))
     }
 
     /// The entry an enable asks for, and the pair it is over, against the pairs and the
@@ -290,7 +300,7 @@ impl Service {
         };
         let asked = DrVolumeSpec::new(req.volume.clone(), req.pair.clone(), req.role, req.policy);
         let entry = match volumes.get(&req.volume) {
-            None => DrVolume { spec: asked },
+            None => DrVolume::new(asked),
             // The relationship is still in the store until both ends have let it go, so
             // enabling it again now would resume one the peer is tearing down.
             Some(existing) if !matches!(existing.spec.status, DrVolumeSpecStatus::Created(_)) => {
@@ -324,17 +334,22 @@ impl Service {
     }
 
     async fn get_volume(&self, req: &GetDrVolume) -> Result<DrVolumeEntry, SvcError> {
+        let pairs = self.pairs.read().await;
         let volume = self.volumes.read().await.get(&req.volume).cloned();
         volume
-            .map(Into::into)
+            .map(|entry| observe(entry, &pairs))
             .ok_or_else(|| SvcError::DrVolumeNotFound {
                 vol_id: req.volume.to_string(),
             })
     }
 
     async fn list_volumes(&self) -> Result<DrVolumes, SvcError> {
+        let pairs = self.pairs.read().await;
         let volumes = self.volumes.read().await;
-        let entries = volumes.values().cloned().map(Into::into);
+        let entries = volumes
+            .values()
+            .cloned()
+            .map(|entry| observe(entry, &pairs));
         Ok(DrVolumes {
             entries: entries.collect(),
         })

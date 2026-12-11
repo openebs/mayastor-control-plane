@@ -3,8 +3,9 @@ use crate::{
     types::v0::{store::SpecStatus, transport::VolumeId},
 };
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::fmt::Debug;
+use std::{fmt::Debug, time::Duration};
 
 rpc_impl_string_id!(
     DrPairId,
@@ -176,11 +177,11 @@ pub struct DrPolicy {
     /// rather than waiting for an operator. Destructive, hence off by default.
     pub auto_resync: bool,
     /// How often the source takes a recovery point.
-    pub schedule: std::time::Duration,
+    pub schedule: Duration,
     /// How long recovery points are kept.
-    pub ttl: std::time::Duration,
+    pub ttl: Duration,
     /// The lag past which the source stops committing. Absent means it never stops.
-    pub max_lag: Option<std::time::Duration>,
+    pub max_lag: Option<Duration>,
 }
 
 /// A volume's part in a dr relationship: the intent, as the api states it.
@@ -221,6 +222,8 @@ pub struct DrVolume {
     /// Lifecycle of this entry: `Created` while replication is enabled, `Deleting` once it
     /// was disabled and the relationship is waiting to be purged.
     pub status: SpecStatus<()>,
+    /// How the replication stands.
+    pub observed: DrVolumeObserved,
 }
 
 /// Enable replication on a volume, or amend the policy of one already enabled.
@@ -258,4 +261,105 @@ pub struct DisableDrVolume {
 pub struct DrVolumes {
     /// The entries.
     pub entries: Vec<DrVolume>,
+}
+
+/// A recovery point, and when it got where it is: committed, as the source's last upload,
+/// or applied, as the destination's.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DrPitMark {
+    /// The point's sequence under the side that wrote it.
+    pub seq: u64,
+    /// When it was committed or applied.
+    pub at: DateTime<Utc>,
+}
+
+/// What the loops report back about a volume's replication, after every round.
+///
+/// Written by the cycle and the convergence, never by the api: the entry's intent is known
+/// the moment it is created, but all of this is only knowable by doing the work. Every
+/// round reports, including those that move nothing, so an idle volume reads as idle and
+/// not as stalled. Empty until the first round has.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Default)]
+pub struct DrReport {
+    /// The newest point the source committed. Always known locally, on the source.
+    pub last_uploaded: Option<DrPitMark>,
+    /// The newest point the destination has converged to. Only known from the
+    /// destination's own report, so a destination that is down is not read as current.
+    pub last_applied: Option<DrPitMark>,
+    /// The peer cluster's identity, learned once it has joined the relationship.
+    pub peer_uid: Option<DrClusterUid>,
+    /// When the peer's progress was last observed. What tells a stale report from a
+    /// destination that is caught up.
+    pub reported_at: Option<DateTime<Utc>>,
+    /// How far the destination is behind: when the source committed its newest point, less
+    /// when the destination last applied one. Absent when either side has not said, rather
+    /// than guessed at.
+    pub lag: Option<Duration>,
+    /// The interval between points actually achieved, against the schedule asked for.
+    pub interval: Option<Duration>,
+    /// Why the volume is where it is, when its state does not say.
+    pub reason: Option<String>,
+}
+
+/// Where a volume's replication stands, derived from its entry whenever it is read.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Eq, PartialEq)]
+pub enum DrState {
+    /// The destination has not applied anything yet, including when it has never
+    /// reported.
+    Enabling,
+    /// The destination's lag is within the schedule.
+    InSync,
+    /// The destination's lag is past the schedule.
+    Degraded,
+    /// Rebuilding from the source after having diverged from it. Reserved: nothing
+    /// resyncs yet.
+    Resyncing,
+    /// The report is too old to say, or says nothing of the lag. Never read as
+    /// `InSync`.
+    Unknown,
+    /// Replication was disabled: the entry is waiting for its relationship to be purged,
+    /// and its last report is no longer where the volume stands.
+    Disabled,
+}
+
+/// How many schedules a report may age before the state it implies is no longer known.
+///
+/// A report comes every round, so this is a round missed and the next one late.
+pub const DR_STALE_SCHEDULES: u32 = 2;
+
+impl DrReport {
+    /// The state this report puts a volume still being replicated in at `now`, for one
+    /// replicated every `schedule`.
+    ///
+    /// Derived rather than stored, so it cannot lag behind the report it comes from, and
+    /// so a report that stops arriving ages into `Unknown` on its own.
+    pub fn state(&self, schedule: Duration, now: DateTime<Utc>) -> DrState {
+        if self.last_applied.is_none() {
+            return DrState::Enabling;
+        }
+        let stale = schedule.saturating_mul(DR_STALE_SCHEDULES);
+        let fresh = self.reported_at.is_some_and(|reported| {
+            // A report from the future, by a skewed clock, is no staler than one from now.
+            (now - reported).to_std().unwrap_or_default() <= stale
+        });
+        match self.lag {
+            _ if !fresh => DrState::Unknown,
+            None => DrState::Unknown,
+            Some(lag) if lag <= schedule => DrState::InSync,
+            Some(_) => DrState::Degraded,
+        }
+    }
+}
+
+/// A volume's replication as it stands: its state, the end it holds, and the report the
+/// state is derived from.
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub struct DrVolumeObserved {
+    /// Derived when the entry was read: from its report, unless it is disabled.
+    pub state: DrState,
+    /// The end of the relationship this volume holds: its pair's `cluster`. Derived, not
+    /// set.
+    pub side: DrClusterId,
+    /// What the loops last reported.
+    pub report: DrReport,
 }

@@ -1921,6 +1921,7 @@ name = "grpc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "events-api",
  "futures",
  "grpc-tls",
