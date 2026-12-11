@@ -10,6 +10,17 @@ package v1.dr;
 //
 // One surface for the agent: the liveness probe every service here has, the cluster pairs
 // it holds, and the volumes replicated over them. Failover joins them as it is built.
+//
+// Errors travel as a ReplyError in each reply, and its kind says what to do next:
+// - Unavailable: not now, and asking again may succeed - the store did not answer, or an
+//   operation is not ready to go ahead yet. Retry.
+// - FailedPrecondition, from Promote, Demote and Resync: only when the operation can never
+//   go ahead without force, because what it would lose has to be accepted. Never for "not
+//   yet": csi-addons answers a failed precondition on promote by retrying with force of
+//   its own accord, which would turn a planned promotion into a forced one.
+// - NotFound, InvalidArgument: the request names nothing, or is not one. Retrying the same
+//   request does not help.
+// - Unimplemented: an operation not built yet.
 service DrGrpc {
   // Liveness probe.
   rpc Probe (ProbeRequest) returns (ProbeResponse) {}
@@ -33,6 +44,15 @@ service DrGrpc {
   rpc ListPoints (ListPointsRequest) returns (PointsReply) {}
   // Fetch one of a volume's recovery points: its header, not its chunk lists.
   rpc GetPoint (GetPointRequest) returns (PointReply) {}
+  // Make a volume the source of its relationship. Declarative: promoting the source
+  // converges. Not implemented yet.
+  rpc PromoteVolume (PromoteVolumeRequest) returns (VolumeReply) {}
+  // Make a volume the destination of its relationship. Declarative, as promoting is. Not
+  // implemented yet.
+  rpc DemoteVolume (DemoteVolumeRequest) returns (VolumeReply) {}
+  // Bring a diverged destination back in line, and say whether it is. A poll as much as a
+  // request. Not implemented yet.
+  rpc ResyncVolume (ResyncVolumeRequest) returns (ResyncVolumeReply) {}
 }
 
 // Liveness probe request.
@@ -446,6 +466,48 @@ message PointReply {
     // The point.
     Point point = 1;
     // Why there is no point to return.
+    common.ReplyError error = 2;
+  }
+}
+
+// Request type for a PromoteVolume request.
+message PromoteVolumeRequest {
+  // The volume to promote.
+  string volume = 1;
+  // Promote even though the peer's newest point cannot be reached, accepting the loss of
+  // whatever it held that this side never applied.
+  bool force = 2;
+}
+
+// Request type for a DemoteVolume request.
+message DemoteVolumeRequest {
+  // The volume to demote.
+  string volume = 1;
+  // Demote even though this side's newest points have not reached the store.
+  bool force = 2;
+}
+
+// Request type for a ResyncVolume request.
+message ResyncVolumeRequest {
+  // The volume to resync.
+  string volume = 1;
+  // Discard this side's un-replicated writes to do it.
+  bool force = 2;
+}
+
+// Where a resync stands.
+message ResyncStatus {
+  // Whether the volume is back in line with its source.
+  bool ready = 1;
+}
+
+// Reply to a resync: where it stands, or why it could not be asked.
+message ResyncVolumeReply {
+  // Either where the resync stands, or the error that stopped it being answered for.
+  oneof reply {
+    // Where it stands.
+    ResyncStatus resync = 1;
+    // Why it could not be answered for.
     common.ReplyError error = 2;
   }
 }

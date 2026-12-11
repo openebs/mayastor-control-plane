@@ -1,9 +1,8 @@
 use crate::{
     controller::{
         io_engine::ReplicaSnapshotApi,
-        reconciler::poller::ReconcilerWorker,
         resources::{OperationGuardArc, ResourceUid},
-        task_poller::{PollContext, PollResult, PollTimer, PollerState, TaskPoller},
+        task_poller::{PollContext, PollPeriods, PollResult, PollTimer, PollerState, TaskPoller},
     },
     node::wrapper::GetterOps,
 };
@@ -20,9 +19,9 @@ pub(super) struct NodeSnapshotGarbageCollector {
 }
 impl NodeSnapshotGarbageCollector {
     /// Return a new `Self`.
-    pub(super) fn new() -> Self {
+    pub(super) fn new(gc_periods: PollPeriods) -> Self {
         Self {
-            counter: ReconcilerWorker::garbage_collection_period(),
+            counter: PollTimer::from(gc_periods),
         }
     }
 }

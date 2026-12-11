@@ -2963,6 +2963,119 @@ paths:
           $ref: '#/components/responses/ServerError'
       security:
         - JWT: [ ]
+  '/dr/volumes/{volume_id}/promote':
+    put:
+      tags:
+        - DisasterRecovery
+      operationId: put_dr_volume_promote
+      description: |-
+        Make the volume the source of its relationship. Declarative: promoting the source
+        converges rather than failing.
+
+        The answers to tell apart, here and on demote and resync: `503 Unavailable` is "not yet"
+        - the operation is not ready to go ahead, or the store did not answer - and asking again
+        may succeed. `412 FailedPrecondition` is only ever "not without `force`": what the
+        operation would lose has to be accepted by the caller. Never the other way about, since
+        csi-addons answers a failed precondition on promote by retrying with `force` of its own
+        accord. `501` until the operation is built.
+      parameters:
+        - in: path
+          name: volume_id
+          required: true
+          schema:
+            $ref: '#/components/schemas/VolumeId'
+        - in: query
+          name: force
+          description: |-
+            Promote even though the peer's newest point cannot be reached, accepting the loss of
+            whatever it held that this side never applied.
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DrVolume'
+        '4XX':
+          $ref: '#/components/responses/ClientError'
+        '5XX':
+          $ref: '#/components/responses/ServerError'
+      security:
+        - JWT: [ ]
+  '/dr/volumes/{volume_id}/demote':
+    put:
+      tags:
+        - DisasterRecovery
+      operationId: put_dr_volume_demote
+      description: |-
+        Make the volume the destination of its relationship. Declarative: demoting a destination
+        converges rather than failing.
+
+        Answers as promoting does: `503` is "not yet" and may be retried, `412` is only ever
+        "not without `force`", and `501` until the operation is built.
+      parameters:
+        - in: path
+          name: volume_id
+          required: true
+          schema:
+            $ref: '#/components/schemas/VolumeId'
+        - in: query
+          name: force
+          description: |-
+            Demote even though this side's newest points have not reached the store.
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DrVolume'
+        '4XX':
+          $ref: '#/components/responses/ClientError'
+        '5XX':
+          $ref: '#/components/responses/ServerError'
+      security:
+        - JWT: [ ]
+  '/dr/volumes/{volume_id}/resync':
+    put:
+      tags:
+        - DisasterRecovery
+      operationId: put_dr_volume_resync
+      description: |-
+        Bring a destination that diverged back in line with its source, and say whether it is. A
+        poll as much as a request: it answers `ready` rather than waiting.
+
+        Answers as promoting does: `503` is "not yet" and may be retried, `412` is only ever
+        "not without `force`", and `501` until the operation is built.
+      parameters:
+        - in: path
+          name: volume_id
+          required: true
+          schema:
+            $ref: '#/components/schemas/VolumeId'
+        - in: query
+          name: force
+          description: |-
+            Discard this side's un-replicated writes to do it.
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DrResyncStatus'
+        '4XX':
+          $ref: '#/components/responses/ClientError'
+        '5XX':
+          $ref: '#/components/responses/ServerError'
+      security:
+        - JWT: [ ]
 components:
   securitySchemes:
     JWT:
@@ -3307,6 +3420,15 @@ components:
         - carried
         - snapshot
         - replicaSnapshot
+    DrResyncStatus:
+      description: Where a resync stands.
+      type: object
+      properties:
+        ready:
+          description: Whether the volume is back in line with its source.
+          type: boolean
+      required:
+        - ready
     DrState:
       description: |-
         Where a volume's replication stands, derived from its entry whenever it is read.

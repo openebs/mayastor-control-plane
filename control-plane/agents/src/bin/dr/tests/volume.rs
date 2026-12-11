@@ -5,12 +5,16 @@ use grpc::operations::{
     volume::traits::VolumeOperations,
 };
 use std::time::Duration;
-use stor_port::types::v0::{
-    openapi::models,
-    store::SpecStatus,
-    transport::{
-        DestroyDrClusterPair, DisableDrVolume, DrPolicy, DrReport, DrRole, DrState, EnableDrVolume,
-        Filter, GetDrVolume, VolumeId,
+use stor_port::{
+    transport_api::ReplyErrorKind,
+    types::v0::{
+        openapi::models,
+        store::SpecStatus,
+        transport::{
+            DemoteDrVolume, DestroyDrClusterPair, DisableDrVolume, DrPolicy, DrReport, DrRole,
+            DrState, EnableDrVolume, Filter, GetDrVolume, PromoteDrVolume, ResyncDrVolume,
+            VolumeId,
+        },
     },
 };
 
@@ -244,6 +248,41 @@ async fn dr_volume() {
     api.put_dr_volume(&SOURCE.parse().unwrap(), unparsed)
         .await
         .expect_err("on a schedule that is not humantime");
+
+    // The operations failover will build are there, with their final shape: a volume
+    // with no entry is not found, and one with an entry is not implemented yet.
+    let promote = |volume: &str| PromoteDrVolume {
+        volume: id(volume),
+        force: false,
+    };
+    let error = dr
+        .promote_volume(&promote(UNKNOWN), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ReplyErrorKind::NotFound);
+    let error = dr
+        .promote_volume(&promote(DESTINATION), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ReplyErrorKind::Unimplemented);
+    let demote = DemoteDrVolume {
+        volume: id(SOURCE),
+        force: true,
+    };
+    let error = dr.demote_volume(&demote, None).await.unwrap_err();
+    assert_eq!(error.kind, ReplyErrorKind::Unimplemented);
+    let resync = ResyncDrVolume {
+        volume: id(DESTINATION),
+        force: false,
+    };
+    let error = dr.resync_volume(&resync, None).await.unwrap_err();
+    assert_eq!(error.kind, ReplyErrorKind::Unimplemented);
+    // As rest's 501, never its 412: that one is reserved for "not without force".
+    let error = api
+        .put_dr_volume_promote(&DESTINATION.parse().unwrap(), Some(false))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status().map(|s| s.as_u16()), Some(501), "{error:?}");
 
     // Disabling marks the entry rather than removing it: the relationship is purged only
     // once both ends have let go of it.

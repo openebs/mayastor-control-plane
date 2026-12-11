@@ -374,6 +374,11 @@ pub struct StartOptions {
     #[clap(long)]
     pub reconcile_idle_period: Option<humantime::Duration>,
 
+    /// Override the core agent's garbage collection period multiplier, ie: the garbage
+    /// collectors run once every this many reconcile periods.
+    #[clap(long)]
+    pub gc_period_multiplier: Option<u32>,
+
     /// Override the core agent's rebuild policy timed-wait setting.
     #[clap(long)]
     pub faulted_child_wait_period: Option<humantime::Duration>,
@@ -559,6 +564,11 @@ impl StartOptions {
     pub fn with_reconcile_period(mut self, busy: Duration, idle: Duration) -> Self {
         self.reconcile_period = Some(busy.into());
         self.reconcile_idle_period = Some(idle.into());
+        self
+    }
+    #[must_use]
+    pub fn with_gc_period_multiplier(mut self, multiplier: u32) -> Self {
+        self.gc_period_multiplier = Some(multiplier);
         self
     }
     #[must_use]
@@ -1152,6 +1162,114 @@ impl ComposeTestNt {
     pub fn clean_on_panic(&self) -> bool {
         self.flags.allow_clean_on_panic
     }
+
+    /// Output the logs of all containers, as is done on panic.
+    /// Useful when failing without a panic, ex: when the cluster fails to start, as the
+    /// containers may be removed on drop, along with their logs.
+    pub fn dump_failure_logs(&self) {
+        if self.logs_on_panic() {
+            self.print_all_logs();
+        }
+        self.dump_report_logs();
+    }
+
+    /// The directory where the logs of failed tests are dumped, if enabled.
+    /// Like the BDD tests, this is the parent of `FAILED_DOCKER_LOGS`, otherwise the repo's
+    /// `ci-report` when running in CI.
+    fn report_dir() -> Option<std::path::PathBuf> {
+        if let Some(logs) = std::env::var_os("FAILED_DOCKER_LOGS").filter(|l| !l.is_empty()) {
+            return std::path::Path::new(&logs)
+                .parent()
+                .map(|p| p.to_path_buf());
+        }
+        let ci = std::env::var("CI").unwrap_or_default();
+        if !["1", "true", "True"].contains(&ci.as_str()) {
+            return None;
+        }
+        let root = std::env::var_os("ROOT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
+        Some(root.join("ci-report"))
+    }
+
+    /// Dump the logs of all containers, and the etcd data, into the report directory under
+    /// `tests/rust/$test_binary/$test_path/`, alongside the BDD's `tests/bdd/...`, so they can
+    /// be collected by the ci-report.
+    fn dump_report_logs(&self) {
+        let Some(report_dir) = Self::report_dir() else {
+            return;
+        };
+
+        // The test harness names each test thread after the test path.
+        let test_name = std::thread::current()
+            .name()
+            .filter(|n| *n != "main")
+            .map(|n| n.replace("::", "/"))
+            .unwrap_or_else(|| format!("unknown/{}", self.name));
+        // Test binaries are named $name-$hash.
+        let test_bin = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.file_stem().map(|s| s.to_string_lossy().to_string()))
+            .map(|s| s.rsplit_once('-').map_or(s.clone(), |(n, _)| n.to_string()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let dir = report_dir
+            .join("tests")
+            .join("rust")
+            .join(test_bin)
+            .join(test_name);
+        // Avoid mixing with the logs from a previous run, which may have had other containers.
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!(
+                    "Failed to remove the previous log dump dir {}: {error}",
+                    dir.display()
+                );
+                return;
+            }
+        }
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            tracing::error!(
+                "Failed to create the log dump dir {}: {error}",
+                dir.display()
+            );
+            return;
+        }
+        tracing::warn!("Dumping container logs to {}", dir.display());
+
+        let output = |file: &std::path::Path| -> std::io::Result<(std::fs::File, std::fs::File)> {
+            let out = std::fs::File::create(file)?;
+            let err = out.try_clone()?;
+            Ok((out, err))
+        };
+        for name in self.composer.containers().keys() {
+            let Ok((out, err)) = output(&dir.join(format!("{name}.txt"))) else {
+                continue;
+            };
+            std::process::Command::new("docker")
+                .args(["logs", name.as_str()])
+                .stdout(out)
+                .stderr(err)
+                .status()
+                .ok();
+        }
+
+        if let Some((_, ip)) = self.composer.containers().get("etcd") {
+            if let Ok((out, err)) = output(&dir.join("etcd-data.txt")) {
+                std::process::Command::new("etcdctl")
+                    .args([
+                        "--endpoints",
+                        &format!("http://{ip}:2379"),
+                        "get",
+                        "--prefix",
+                        "",
+                    ])
+                    .stdout(out)
+                    .stderr(err)
+                    .status()
+                    .ok();
+            }
+        }
+    }
 }
 impl std::ops::Deref for ComposeTestNt {
     type Target = composer::ComposeTest;
@@ -1163,8 +1281,8 @@ impl Drop for ComposeTestNt {
     fn drop(&mut self) {
         use std::process::Command;
 
-        if std::thread::panicking() && self.logs_on_panic() {
-            self.print_all_logs();
+        if std::thread::panicking() {
+            self.dump_failure_logs();
         }
 
         if self.clean() && (!std::thread::panicking() || self.clean_on_panic()) {

@@ -9,7 +9,8 @@ use crate::controller::{
         OperationGuardArc,
     },
     task_poller::{
-        PollContext, PollEvent, PollResult, PollTimer, PollTriggerEvent, PollerState, TaskPoller,
+        PollContext, PollEvent, PollPeriods, PollResult, PollTimer, PollTriggerEvent, PollerState,
+        TaskPoller,
     },
 };
 use stor_port::types::v0::{store::replica::ReplicaSpec, transport::ReplicaOwners};
@@ -22,9 +23,9 @@ pub(crate) struct ReplicaReconciler {
 
 impl ReplicaReconciler {
     /// Return a new `Self`
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(gc_periods: PollPeriods) -> Self {
         Self {
-            counter: PollTimer::from(5),
+            counter: PollTimer::from(gc_periods),
         }
     }
 }

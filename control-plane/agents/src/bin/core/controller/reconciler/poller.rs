@@ -4,7 +4,7 @@ use crate::controller::{
     },
     registry::Registry,
     task_poller::{
-        squash_results, PollContext, PollEvent, PollResult, PollTimer, PollTriggerEvent,
+        squash_results, PollContext, PollEvent, PollPeriods, PollResult, PollTriggerEvent,
         PollerState, TaskPoller,
     },
 };
@@ -26,16 +26,17 @@ impl std::fmt::Debug for ReconcilerWorker {
     }
 }
 impl ReconcilerWorker {
-    /// Create a new `Self` with the provided communication channels
-    pub(super) fn new() -> Self {
+    /// Create a new `Self` with the provided communication channels, where the garbage
+    /// collectors run every `gc_periods` reconcile periods.
+    pub(super) fn new(gc_periods: PollPeriods) -> Self {
         let poll_targets: Vec<Box<dyn TaskPoller>> = vec![
             Box::new(PersistentStoreReconciler::new()),
             Box::new(pool::PoolReconciler::new()),
-            Box::new(nexus::NexusReconciler::new()),
-            Box::new(volume::VolumeReconciler::new()),
-            Box::new(replica::ReplicaReconciler::new()),
-            Box::new(node::NodeReconciler::new()),
-            Box::new(snapshot::VolumeSnapshotReconciler::new()),
+            Box::new(nexus::NexusReconciler::new(gc_periods)),
+            Box::new(volume::VolumeReconciler::new(gc_periods)),
+            Box::new(replica::ReplicaReconciler::new(gc_periods)),
+            Box::new(node::NodeReconciler::new(gc_periods)),
+            Box::new(snapshot::VolumeSnapshotReconciler::new(gc_periods)),
         ];
 
         // if events are sent before the worker is started they may fill up the buffer
@@ -118,9 +119,5 @@ impl ReconcilerWorker {
         }
         tracing::trace!("Leaving the reconcile loop...");
         squash_results(results)
-    }
-
-    pub(crate) fn garbage_collection_period() -> PollTimer {
-        PollTimer::from(5)
     }
 }

@@ -661,9 +661,14 @@ impl Cluster {
         )
         .unwrap();
 
-        components
+        if let Err(error) = components
             .start_wait(&composer, std::time::Duration::from_secs(40))
-            .await?;
+            .await
+        {
+            // We're not panicking (yet), so the logs would be lost when the composer is dropped.
+            composer.dump_failure_logs();
+            return Err(error);
+        }
 
         let unknown_module = "unknown".to_string();
         let mut test_module = None;
@@ -1068,6 +1073,12 @@ impl ClusterBuilder {
     #[must_use]
     pub fn with_reconcile_period(mut self, busy: Duration, idle: Duration) -> Self {
         self.opts = self.opts.with_reconcile_period(busy, idle);
+        self
+    }
+    /// The garbage collectors run once every `multiplier` reconcile periods.
+    #[must_use]
+    pub fn with_gc_period_multiplier(mut self, multiplier: u32) -> Self {
+        self.opts = self.opts.with_gc_period_multiplier(multiplier);
         self
     }
     #[must_use]

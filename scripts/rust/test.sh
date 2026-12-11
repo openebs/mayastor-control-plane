@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 
 SCRIPT_DIR="$(dirname "$0")"
+ROOT_DIR="$(realpath "$SCRIPT_DIR/../..")"
+CI_REPORT="$ROOT_DIR/ci-report"
+# Failed deployer cluster tests dump their logs alongside this, see deployer's ComposeTestNt.
+# Must be absolute, as cargo runs each test binary from its package directory.
+export FAILED_DOCKER_LOGS="$CI_REPORT/docker-logs.txt"
 
 ARGS=""
 OPTS=""

@@ -1,11 +1,11 @@
 use crate::controller::{
-    reconciler::{poller::ReconcilerWorker, GarbageCollect, PollContext, TaskPoller},
+    reconciler::{GarbageCollect, PollContext, TaskPoller},
     resources::{
         operations::{ResourceLifecycle, ResourceOwnerUpdate, ResourceResize},
         operations_helper::{OperationSequenceGuard, SpecOperationsHelper},
         OperationGuardArc, ResourceUid, TraceSpan, TraceStrLog,
     },
-    task_poller::{PollEvent, PollResult, PollTimer, PollTriggerEvent, PollerState},
+    task_poller::{PollEvent, PollPeriods, PollResult, PollTimer, PollTriggerEvent, PollerState},
 };
 use agents::errors::SvcError;
 use stor_port::types::v0::{
@@ -21,9 +21,9 @@ pub(super) struct GarbageCollector {
 }
 impl GarbageCollector {
     /// Return a new `Self`.
-    pub(super) fn new() -> Self {
+    pub(super) fn new(gc_periods: PollPeriods) -> Self {
         Self {
-            counter: ReconcilerWorker::garbage_collection_period(),
+            counter: PollTimer::from(gc_periods),
         }
     }
 }

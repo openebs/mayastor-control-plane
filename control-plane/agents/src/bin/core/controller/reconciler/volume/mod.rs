@@ -20,21 +20,21 @@ pub(crate) struct VolumeReconciler {
     poll_targets: Vec<Box<dyn TaskPoller>>,
 }
 impl VolumeReconciler {
-    /// Return new `Self` with the provided period.
-    pub(crate) fn from(period: PollPeriods) -> Self {
+    /// Return new `Self` with the provided period. and garbage collection periods.
+    pub(crate) fn from(period: PollPeriods, gc_periods: PollPeriods) -> Self {
         VolumeReconciler {
             counter: PollTimer::from(period),
             poll_targets: vec![
                 Box::new(HotSpareReconciler::new()),
-                Box::new(GarbageCollector::new()),
+                Box::new(GarbageCollector::new(gc_periods)),
                 Box::new(VolumeNexusReconciler::new()),
                 Box::new(OfflineRebuildReconciler::new()),
             ],
         }
     }
-    /// Return new `Self` with the default period.
-    pub(crate) fn new() -> Self {
-        Self::from(1)
+    /// Return new `Self` with the default period. and the given garbage collection periods.
+    pub(crate) fn new(gc_periods: PollPeriods) -> Self {
+        Self::from(1, gc_periods)
     }
 }
 

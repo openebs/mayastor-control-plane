@@ -4,10 +4,10 @@ use std::time::Duration;
 use stor_port::types::v0::{
     openapi::apis::Uuid,
     transport::{
-        CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrPitMark,
-        DrPolicy, DrReport, DrRole, DrS3Credentials, DrS3Keys, DrS3Transport, DrState, DrTransport,
-        DrVolume, DrVolumeObserved, EnableDrVolume, GetDrClusterPair, GetDrPoint, GetDrVolume,
-        ListDrPoints,
+        CreateDrClusterPair, DemoteDrVolume, DestroyDrClusterPair, DisableDrVolume, DrClusterPair,
+        DrPitMark, DrPolicy, DrReport, DrRole, DrS3Credentials, DrS3Keys, DrS3Transport, DrState,
+        DrTransport, DrVolume, DrVolumeObserved, EnableDrVolume, GetDrClusterPair, GetDrPoint,
+        GetDrVolume, ListDrPoints, PromoteDrVolume, ResyncDrVolume,
     },
 };
 
@@ -329,5 +329,53 @@ impl apis::actix_server::DisasterRecovery for RestApi {
             point.snapshot,
             point.replica_snapshot,
         ))
+    }
+
+    async fn put_dr_volume_promote(
+        Path(volume_id): Path<Uuid>,
+        Query(force): Query<Option<bool>>,
+    ) -> Result<models::DrVolume, RestError<RestJsonError>> {
+        let volume = client()?
+            .promote_volume(
+                &PromoteDrVolume {
+                    volume: volume_id.into(),
+                    force: force.unwrap_or_default(),
+                },
+                None,
+            )
+            .await?;
+        Ok(volume_to_models(volume))
+    }
+
+    async fn put_dr_volume_demote(
+        Path(volume_id): Path<Uuid>,
+        Query(force): Query<Option<bool>>,
+    ) -> Result<models::DrVolume, RestError<RestJsonError>> {
+        let volume = client()?
+            .demote_volume(
+                &DemoteDrVolume {
+                    volume: volume_id.into(),
+                    force: force.unwrap_or_default(),
+                },
+                None,
+            )
+            .await?;
+        Ok(volume_to_models(volume))
+    }
+
+    async fn put_dr_volume_resync(
+        Path(volume_id): Path<Uuid>,
+        Query(force): Query<Option<bool>>,
+    ) -> Result<models::DrResyncStatus, RestError<RestJsonError>> {
+        let resync = client()?
+            .resync_volume(
+                &ResyncDrVolume {
+                    volume: volume_id.into(),
+                    force: force.unwrap_or_default(),
+                },
+                None,
+            )
+            .await?;
+        Ok(models::DrResyncStatus::new_all(resync.ready))
     }
 }
