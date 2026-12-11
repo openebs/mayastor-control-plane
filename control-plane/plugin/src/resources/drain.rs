@@ -1,18 +1,18 @@
 pub struct NodeDrain {}
 pub struct NodeDrains {}
 pub struct PoolDrain {}
+pub struct PoolDrains {}
 
 use async_trait::async_trait;
 use openapi::models::{CordonDrainState, PoolDrainStateExt, PoolDrainStats};
 use prettytable::Row;
-use serde::Serialize;
 
 use crate::{
     operations::{Get, List, PluginResult},
     resources::{
         error::Error,
         node::{node_display_print, node_display_print_one, NodeDisplayFormat},
-        utils::{optional_cell, print_table, CreateRows, GetHeaderRow, OutputFormat},
+        utils::{optional_cell, print_table, CreateRow, GetHeaderRow, OutputFormat},
         NodeId, PoolId,
     },
     rest_wrapper::RestClient,
@@ -66,17 +66,7 @@ impl List for NodeDrains {
     }
 }
 
-/// Pool drain progress, displayed as a single row of columns.
-/// The full state, including the moving replicas, is available in the json/yaml output.
-#[derive(Serialize)]
-struct PoolDrainDisplay {
-    #[serde(skip)]
-    id: PoolId,
-    #[serde(flatten)]
-    state: PoolDrainStateExt,
-}
-
-impl GetHeaderRow for PoolDrainDisplay {
+impl GetHeaderRow for PoolDrainStateExt {
     fn get_header_row(&self) -> Row {
         row![
             "ID",
@@ -89,10 +79,12 @@ impl GetHeaderRow for PoolDrainDisplay {
     }
 }
 
-impl CreateRows for PoolDrainDisplay {
-    fn create_rows(&self) -> Vec<Row> {
-        let initial = self.state.initial.as_ref();
-        let current = self.state.current.as_ref();
+/// Pool drain progress, displayed as a single row of columns.
+/// The full state, including the moving replicas, is available in the json/yaml output.
+impl CreateRow for PoolDrainStateExt {
+    fn row(&self) -> Row {
+        let initial = self.initial.as_ref();
+        let current = self.current.as_ref();
         let pair = |value: fn(&PoolDrainStats) -> String| {
             format!(
                 "{}/{}",
@@ -100,14 +92,14 @@ impl CreateRows for PoolDrainDisplay {
                 optional_cell(current.map(value))
             )
         };
-        vec![row![
+        row![
             self.id,
-            self.state.phase,
-            optional_cell(self.state.reason),
+            self.phase,
+            optional_cell(self.reason),
             pair(|u| u.replica_count.to_string()),
             pair(|u| u.snapshot_count.to_string()),
             pair(|u| ::utils::bytes::into_human(u.used)),
-        ]]
+        ]
     }
 }
 
@@ -115,22 +107,30 @@ impl CreateRows for PoolDrainDisplay {
 impl Get for PoolDrain {
     type ID = PoolId;
     async fn get(id: &Self::ID, output: &OutputFormat) -> PluginResult {
-        let state = RestClient::client()
+        let drain = RestClient::client()
             .pools_api()
-            .get_pool_drain(id)
+            .get_drain_pool(id)
             .await
             .map_err(|source| Error::GetPoolDrainError {
                 id: id.to_string(),
                 source,
             })?
             .into_body();
-        print_table(
-            output,
-            PoolDrainDisplay {
-                id: id.clone(),
-                state,
-            },
-        );
+        print_table(output, drain);
+        Ok(())
+    }
+}
+
+#[async_trait(?Send)]
+impl List for PoolDrains {
+    async fn list(output: &OutputFormat) -> PluginResult {
+        let drains = RestClient::client()
+            .pools_api()
+            .get_drain_pools()
+            .await
+            .map_err(|source| Error::ListPoolDrainsError { source })?
+            .into_body();
+        print_table(output, drains);
         Ok(())
     }
 }

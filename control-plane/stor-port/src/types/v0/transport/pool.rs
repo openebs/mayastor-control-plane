@@ -736,6 +736,7 @@ impl TryFrom<Pool> for models::PoolDrainStateExt {
             current = None;
         }
         Ok(Self {
+            id: pool.id.to_string(),
             phase: record.phase.into(),
             reason: record.reason.into_opt(),
             initial: record.initial_stats.into_opt(),

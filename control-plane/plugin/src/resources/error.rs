@@ -113,6 +113,11 @@ pub enum Error {
         id: String,
         source: openapi::tower::client::Error<openapi::models::RestJsonError>,
     },
+    /// Error when list pool drains request fails.
+    #[snafu(display("Failed to list pool drains. Error {source}"))]
+    ListPoolDrainsError {
+        source: openapi::tower::client::Error<openapi::models::RestJsonError>,
+    },
     /// Error when the pool returned by a successful drain request carries no drain state.
     #[snafu(display("Pool {id} drain was accepted but the response carries no drain state"))]
     PoolDrainStateMissing { id: String },

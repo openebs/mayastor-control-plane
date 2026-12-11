@@ -301,11 +301,13 @@ pub enum GetDrainArgs {
         id: NodeId,
     },
     Nodes,
-    /// Get the drain progress for the pool with the given ID.
+    /// Get the drain progress of the pool with the given ID.
     Pool {
         /// The id of the pool to get the drain progress from.
         id: PoolId,
     },
+    /// Get the drain progress of all pools.
+    Pools,
 }
 
 /// Delete resources.
