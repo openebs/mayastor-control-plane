@@ -23,6 +23,10 @@ fn main() {
             ".v1.dr.VolumesReply.reply",
             "#[allow(clippy::large_enum_variant)]",
         )
+        .type_attribute(
+            ".v1.dr.PointReply.reply",
+            "#[allow(clippy::large_enum_variant)]",
+        )
         .compile_protos(
             &[
                 "proto/v1/pool/pool.proto",

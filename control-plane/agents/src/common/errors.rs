@@ -163,6 +163,8 @@ pub enum SvcError {
     InvalidDrClusterPair { error: String },
     #[snafu(display("Dr volume '{vol_id}' not found"))]
     DrVolumeNotFound { vol_id: String },
+    #[snafu(display("Dr volume '{vol_id}' has no committed point {seq}"))]
+    DrPointNotFound { vol_id: String, seq: u64 },
     #[snafu(display("Invalid dr volume: {error}"))]
     InvalidDrVolume { error: String },
     #[snafu(display("Dr cluster pair '{pair}' store: {error}"))]
@@ -566,6 +568,7 @@ impl SvcError {
             Self::DrClusterPairNotFound { .. } => tonic::Code::NotFound,
             Self::InvalidDrClusterPair { .. } => tonic::Code::InvalidArgument,
             Self::DrVolumeNotFound { .. } => tonic::Code::NotFound,
+            Self::DrPointNotFound { .. } => tonic::Code::NotFound,
             Self::InvalidDrVolume { .. } => tonic::Code::InvalidArgument,
             Self::DrStore { transient, .. } => match transient {
                 true => tonic::Code::Unavailable,
@@ -925,7 +928,7 @@ impl From<SvcError> for ReplyError {
                 source,
                 extra,
             },
-            SvcError::DrVolumeNotFound { .. } => ReplyError {
+            SvcError::DrVolumeNotFound { .. } | SvcError::DrPointNotFound { .. } => ReplyError {
                 kind: ReplyErrorKind::NotFound,
                 resource: ResourceKind::DrVolume,
                 source,

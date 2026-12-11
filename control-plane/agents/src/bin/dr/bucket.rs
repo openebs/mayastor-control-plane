@@ -2,8 +2,8 @@
 
 use agents::errors::SvcError;
 use dr_store::{
-    ClusterConfig, ClusterState, Clusters, DrConfig, HashAlgorithm, Prefix, Role, S3Config, S3Keys,
-    Side, Sides, Store, UploadFormat, VERSION,
+    ClusterConfig, ClusterState, Clusters, DrConfig, DrPit, HashAlgorithm, PitId, Points, Prefix,
+    Role, S3Config, S3Keys, Side, Sides, Store, UploadFormat, VERSION,
 };
 use std::{
     path::{Path, PathBuf},
@@ -223,6 +223,89 @@ impl Bucket {
                 .await?;
         }
         Ok(())
+    }
+
+    /// The config of the side whose points `volume` replicates: this side's own on the
+    /// source, the peer's on the destination - which is absent until the peer joins.
+    async fn writer(
+        &self,
+        pair: &DrClusterPairSpec,
+        volume: &DrVolumeSpec,
+    ) -> Result<Option<DrConfig>, SvcError> {
+        let layout = self.prefix.relationship(volume.dr.as_str());
+        match volume.role {
+            DrRole::Source => {
+                let side = Side::new(pair.cluster.as_str(), pair.cluster_uid.as_str());
+                self.timed(self.store.cfg(&layout, &side)).await
+            }
+            DrRole::Destination => {
+                self.timed(self.store.find_peer(&layout, pair.peer.as_str()))
+                    .await
+            }
+        }
+    }
+
+    /// The side whose points `volume` replicates and its head, the sequence of its newest
+    /// committed point. None until that side has joined and committed one.
+    ///
+    /// The head is what commits a point, for the list and for a single read alike: a
+    /// cycle writes under its sequence, its point last, and only then moves its head, so
+    /// a point past the head is not one yet.
+    async fn committed(
+        &self,
+        pair: &DrClusterPairSpec,
+        volume: &DrVolumeSpec,
+    ) -> Result<Option<(DrConfig, u64)>, SvcError> {
+        let Some(writer) = self.writer(pair, volume).await? else {
+            return Ok(None);
+        };
+        let layout = self.prefix.relationship(volume.dr.as_str());
+        let state = self
+            .timed(self.store.state(&layout, &writer.side()))
+            .await?;
+        Ok(state
+            .and_then(|state| state.head)
+            .map(|head| (writer, head)))
+    }
+
+    /// The names of the committed points `volume` replicates, oldest first.
+    pub(crate) async fn points(
+        &self,
+        pair: &DrClusterPairSpec,
+        volume: &DrVolumeSpec,
+    ) -> Result<Vec<PitId>, SvcError> {
+        let Some((writer, head)) = self.committed(pair, volume).await? else {
+            return Ok(Vec::new());
+        };
+        let layout = self.prefix.relationship(volume.dr.as_str());
+        let side = writer.side();
+        let seqs = self.timed(self.store.point_seqs(&layout, &side)).await?;
+        let committed = seqs.into_iter().take_while(|seq| *seq <= head);
+        Ok(committed
+            .map(|seq| PitId {
+                writer: side.cluster.clone(),
+                seq,
+            })
+            .collect())
+    }
+
+    /// One of the points `volume` replicates, if it is committed: by the same rule as the
+    /// list, so the two never disagree about a point.
+    pub(crate) async fn point(
+        &self,
+        pair: &DrClusterPairSpec,
+        volume: &DrVolumeSpec,
+        seq: u64,
+    ) -> Result<Option<DrPit>, SvcError> {
+        let Some((writer, head)) = self.committed(pair, volume).await? else {
+            return Ok(None);
+        };
+        if seq > head {
+            return Ok(None);
+        }
+        let layout = self.prefix.relationship(volume.dr.as_str());
+        self.timed(self.store.point(&layout, &writer.side(), seq, writer.hash))
+            .await
     }
 
     async fn timed<T>(

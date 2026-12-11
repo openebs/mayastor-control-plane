@@ -17,8 +17,9 @@ use stor_port::{
         },
         transport::{
             CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair,
-            DrClusterPairs, DrPairId, DrPolicy, DrVolume as DrVolumeEntry, DrVolumes,
-            EnableDrVolume, Filter, GetDrClusterPair, GetDrVolume, VolumeId,
+            DrClusterPairs, DrPairId, DrPitId, DrPoint, DrPoints, DrPolicy,
+            DrVolume as DrVolumeEntry, DrVolumes, EnableDrVolume, Filter, GetDrClusterPair,
+            GetDrPoint, GetDrVolume, ListDrPoints, VolumeId,
         },
     },
 };
@@ -87,6 +88,14 @@ fn as_transport(spec: DrClusterPairSpec) -> DrClusterPair {
 fn observe(entry: DrVolume, pairs: &HashMap<DrPairId, DrClusterPairSpec>) -> DrVolumeEntry {
     let side = pairs.get(&entry.spec.pair).map(|pair| pair.cluster.clone());
     entry.observe(side.unwrap_or_default(), Utc::now())
+}
+
+/// A point's name as the api reports it.
+fn pit_id(id: dr_store::PitId) -> DrPitId {
+    DrPitId {
+        writer: id.writer.as_str().into(),
+        seq: id.seq,
+    }
 }
 
 /// A volume entry's policy: every interval in it has to be one.
@@ -355,6 +364,56 @@ impl Service {
         })
     }
 
+    /// A volume's entry and the pair it is over.
+    ///
+    /// Copied out, so the store can be read without either lock held.
+    async fn entry(&self, volume: &VolumeId) -> Result<(DrClusterPairSpec, DrVolume), SvcError> {
+        let pairs = self.pairs.read().await;
+        let volumes = self.volumes.read().await;
+        let Some(entry) = volumes.get(volume) else {
+            return Err(SvcError::DrVolumeNotFound {
+                vol_id: volume.to_string(),
+            });
+        };
+        let Some(pair) = pairs.get(&entry.spec.pair) else {
+            return Err(SvcError::DrClusterPairNotFound {
+                id: entry.spec.pair.to_string(),
+            });
+        };
+        Ok((pair.clone(), entry.clone()))
+    }
+
+    async fn points(&self, req: &ListDrPoints) -> Result<DrPoints, SvcError> {
+        let (pair, entry) = self.entry(&req.volume).await?;
+        let bucket = self.buckets.open(&pair)?;
+        let points = bucket.points(&pair, &entry.spec).await?;
+        Ok(DrPoints {
+            entries: points.into_iter().map(pit_id).collect(),
+        })
+    }
+
+    async fn point(&self, req: &GetDrPoint) -> Result<DrPoint, SvcError> {
+        let (pair, entry) = self.entry(&req.volume).await?;
+        let bucket = self.buckets.open(&pair)?;
+        let Some(point) = bucket.point(&pair, &entry.spec, req.seq).await? else {
+            return Err(SvcError::DrPointNotFound {
+                vol_id: req.volume.to_string(),
+                seq: req.seq,
+            });
+        };
+        Ok(DrPoint {
+            id: pit_id(point.id),
+            epoch: point.epoch,
+            volume_size: point.volume_size,
+            chunk_size: point.chunk_size,
+            allocated: point.allocated,
+            changed: point.changed.len() as u64,
+            carried: point.carried,
+            snapshot: point.snapshot,
+            replica_snapshot: point.replica_snapshot,
+        })
+    }
+
     /// Disabling replication marks the entry rather than removing it: the relationship's
     /// objects are shared with the peer, so they are purged only once both ends have let
     /// go of it, and the entry is what says this end has.
@@ -437,6 +496,18 @@ impl DrOperations for Service {
         _ctx: Option<Context>,
     ) -> Result<(), ReplyError> {
         Ok(self.disable_volume(req).await?)
+    }
+
+    async fn points(
+        &self,
+        req: &ListDrPoints,
+        _ctx: Option<Context>,
+    ) -> Result<DrPoints, ReplyError> {
+        Ok(self.points(req).await?)
+    }
+
+    async fn point(&self, req: &GetDrPoint, _ctx: Option<Context>) -> Result<DrPoint, ReplyError> {
+        Ok(self.point(req).await?)
     }
 }
 

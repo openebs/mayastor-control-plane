@@ -29,6 +29,10 @@ service DrGrpc {
   rpc ListVolumes (ListVolumesRequest) returns (VolumesReply) {}
   // Disable replication on a volume.
   rpc DisableVolume (DisableVolumeRequest) returns (DisableVolumeReply) {}
+  // List a volume's committed recovery points: its relationship's source's.
+  rpc ListPoints (ListPointsRequest) returns (PointsReply) {}
+  // Fetch one of a volume's recovery points: its header, not its chunk lists.
+  rpc GetPoint (GetPointRequest) returns (PointReply) {}
 }
 
 // Liveness probe request.
@@ -368,4 +372,80 @@ message VolumesReply {
 message DisableVolumeReply {
   // Why replication was not disabled. Absent when it was.
   optional common.ReplyError error = 1;
+}
+
+// A recovery point's name: the side that wrote it, and its sequence there.
+message PitId {
+  // The end of the relationship that wrote it.
+  string writer = 1;
+  // Its sequence under that side.
+  uint64 seq = 2;
+}
+
+// A recovery point's header: what it was taken from, and how much it holds. Not its chunk
+// lists, which run to millions of entries on a large volume.
+message Point {
+  // Its name.
+  PitId id = 1;
+  // The writer's epoch when it committed the point.
+  uint64 epoch = 2;
+  // The volume's size at this point.
+  uint64 volume_size = 3;
+  // The writer's unit: every offset is a multiple of it.
+  uint64 chunk_size = 4;
+  // Bytes the chunks its cycle changed cover.
+  uint64 allocated = 5;
+  // How many chunks its cycle changed.
+  uint64 changed = 6;
+  // How many chunks it carried forward from the point before.
+  uint64 carried = 7;
+  // The volume snapshot it was taken from.
+  string snapshot = 8;
+  // The replica snapshot actually read.
+  string replica_snapshot = 9;
+}
+
+// A volume's committed recovery points, oldest first. Names only: a point's header is a
+// read of its own.
+message Points {
+  // The points.
+  repeated PitId entries = 1;
+}
+
+// Request type for a ListPoints request.
+message ListPointsRequest {
+  // The volume whose relationship's points to list. The source's points are listed, which
+  // are this side's on the source and the peer's on the destination; none until the peer
+  // has joined.
+  string volume = 1;
+}
+
+// Request type for a GetPoint request.
+message GetPointRequest {
+  // The volume whose relationship's point to fetch.
+  string volume = 1;
+  // The point's sequence under the source.
+  uint64 seq = 2;
+}
+
+// Reply carrying a volume's points, or why there are none.
+message PointsReply {
+  // Either the points, or the error that stopped them being listed.
+  oneof reply {
+    // The points.
+    Points points = 1;
+    // Why they could not be listed.
+    common.ReplyError error = 2;
+  }
+}
+
+// Reply carrying one point's header, or why there is none.
+message PointReply {
+  // Either the point, or the error that stopped it being answered for.
+  oneof reply {
+    // The point.
+    Point point = 1;
+    // Why there is no point to return.
+    common.ReplyError error = 2;
+  }
 }

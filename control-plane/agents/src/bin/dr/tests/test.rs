@@ -1,4 +1,5 @@
 mod pair;
+mod point;
 mod volume;
 
 use deployer_cluster::Cluster;

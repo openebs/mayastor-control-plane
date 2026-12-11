@@ -2,8 +2,8 @@ use crate::{
     context::{Client, Context, TracedChannel},
     dr,
     dr::{
-        cluster_pair_reply, cluster_pairs_reply, dr_grpc_client, volume_reply, volumes_reply,
-        ProbeRequest,
+        cluster_pair_reply, cluster_pairs_reply, dr_grpc_client, point_reply, points_reply,
+        volume_reply, volumes_reply, ProbeRequest,
     },
     operations::dr::traits::DrOperations,
 };
@@ -12,7 +12,8 @@ use stor_port::{
     transport_api::{ReplyError, ResourceKind, TimeoutOptions},
     types::v0::transport::{
         CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrClusterPairs,
-        DrVolume, DrVolumes, EnableDrVolume, GetDrClusterPair, GetDrVolume,
+        DrPoint, DrPoints, DrVolume, DrVolumes, EnableDrVolume, GetDrClusterPair, GetDrPoint,
+        GetDrVolume, ListDrPoints,
     },
 };
 use tonic::transport::Uri;
@@ -226,6 +227,43 @@ impl DrOperations for DrClient {
         match reply.error {
             Some(error) => Err(error.into()),
             None => Ok(()),
+        }
+    }
+
+    #[tracing::instrument(name = "DrClient::points", level = "debug", skip(self), err)]
+    async fn points(
+        &self,
+        req: &ListDrPoints,
+        _ctx: Option<Context>,
+    ) -> Result<DrPoints, ReplyError> {
+        let reply = self
+            .client()
+            .list_points(dr::ListPointsRequest {
+                volume: req.volume.to_string(),
+            })
+            .await?
+            .into_inner();
+        match reply.reply {
+            Some(points_reply::Reply::Points(points)) => Ok(points.into()),
+            Some(points_reply::Reply::Error(error)) => Err(error.into()),
+            None => Err(ReplyError::invalid_response(ResourceKind::DrVolume)),
+        }
+    }
+
+    #[tracing::instrument(name = "DrClient::point", level = "debug", skip(self), err)]
+    async fn point(&self, req: &GetDrPoint, _ctx: Option<Context>) -> Result<DrPoint, ReplyError> {
+        let reply = self
+            .client()
+            .get_point(dr::GetPointRequest {
+                volume: req.volume.to_string(),
+                seq: req.seq,
+            })
+            .await?
+            .into_inner();
+        match reply.reply {
+            Some(point_reply::Reply::Point(point)) => point.try_into(),
+            Some(point_reply::Reply::Error(error)) => Err(error.into()),
+            None => Err(ReplyError::invalid_response(ResourceKind::DrVolume)),
         }
     }
 }

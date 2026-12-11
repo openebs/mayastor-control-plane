@@ -5,9 +5,9 @@ use stor_port::{
     transport_api::{ReplyError, ResourceKind},
     types::v0::transport::{
         CreateDrClusterPair, DestroyDrClusterPair, DisableDrVolume, DrClusterPair, DrClusterPairs,
-        DrId, DrPitMark, DrPolicy, DrReport, DrRole, DrS3Credentials, DrS3Keys, DrS3Transport,
-        DrState, DrTransport, DrVolume, DrVolumeObserved, DrVolumes, EnableDrVolume,
-        GetDrClusterPair, GetDrVolume, VolumeId,
+        DrId, DrPitId, DrPitMark, DrPoint, DrPoints, DrPolicy, DrReport, DrRole, DrS3Credentials,
+        DrS3Keys, DrS3Transport, DrState, DrTransport, DrVolume, DrVolumeObserved, DrVolumes,
+        EnableDrVolume, GetDrClusterPair, GetDrPoint, GetDrVolume, ListDrPoints, VolumeId,
     },
 };
 
@@ -59,6 +59,14 @@ pub trait DrOperations: Send + Sync {
         req: &DisableDrVolume,
         ctx: Option<Context>,
     ) -> Result<(), ReplyError>;
+    /// List a volume's committed recovery points.
+    async fn points(
+        &self,
+        req: &ListDrPoints,
+        ctx: Option<Context>,
+    ) -> Result<DrPoints, ReplyError>;
+    /// Fetch one of a volume's committed recovery points.
+    async fn point(&self, req: &GetDrPoint, ctx: Option<Context>) -> Result<DrPoint, ReplyError>;
 }
 
 // ---- transport -> grpc -------------------------------------------------------------------
@@ -518,6 +526,85 @@ impl TryFrom<dr::Observed> for DrVolumeObserved {
                 .map(TryInto::try_into)
                 .transpose()?
                 .unwrap_or_default(),
+        })
+    }
+}
+
+// ---- recovery points ---------------------------------------------------------------------
+
+impl From<DrPitId> for dr::PitId {
+    fn from(src: DrPitId) -> Self {
+        Self {
+            writer: src.writer.to_string(),
+            seq: src.seq,
+        }
+    }
+}
+
+impl From<dr::PitId> for DrPitId {
+    fn from(src: dr::PitId) -> Self {
+        Self {
+            writer: src.writer.into(),
+            seq: src.seq,
+        }
+    }
+}
+
+impl From<DrPoints> for dr::Points {
+    fn from(src: DrPoints) -> Self {
+        Self {
+            entries: src.entries.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<dr::Points> for DrPoints {
+    fn from(src: dr::Points) -> Self {
+        Self {
+            entries: src.entries.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<DrPoint> for dr::Point {
+    fn from(src: DrPoint) -> Self {
+        Self {
+            id: Some(src.id.into()),
+            epoch: src.epoch,
+            volume_size: src.volume_size,
+            chunk_size: src.chunk_size,
+            allocated: src.allocated,
+            changed: src.changed,
+            carried: src.carried,
+            snapshot: src.snapshot.to_string(),
+            replica_snapshot: src.replica_snapshot.to_string(),
+        }
+    }
+}
+
+/// A snapshot's uuid off the wire.
+fn snapshot_id(field: &str, src: &str) -> Result<uuid::Uuid, ReplyError> {
+    src.parse().map_err(|error: uuid::Error| {
+        ReplyError::invalid_argument(ResourceKind::DrVolume, field, error.to_string())
+    })
+}
+
+impl TryFrom<dr::Point> for DrPoint {
+    type Error = ReplyError;
+    fn try_from(src: dr::Point) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: src
+                .id
+                .ok_or_else(|| ReplyError::missing_argument(ResourceKind::DrVolume, "id"))?
+                .into(),
+            epoch: src.epoch,
+            volume_size: src.volume_size,
+            chunk_size: src.chunk_size,
+            allocated: src.allocated,
+            changed: src.changed,
+            carried: src.carried,
+            snapshot: snapshot_id("snapshot", &src.snapshot)?,
+            replica_snapshot: snapshot_id("replica_snapshot", &src.replica_snapshot)?,
         })
     }
 }

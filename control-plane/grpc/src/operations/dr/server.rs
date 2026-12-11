@@ -1,13 +1,17 @@
 use crate::{
     dr,
-    dr::{cluster_pair_reply, cluster_pairs_reply, dr_grpc_server, volume_reply, volumes_reply},
+    dr::{
+        cluster_pair_reply, cluster_pairs_reply, dr_grpc_server, point_reply, points_reply,
+        volume_reply, volumes_reply,
+    },
     operations::dr::traits::{volume_id, DrOperations},
 };
 use std::sync::Arc;
 use stor_port::{
     transport_api::ReplyError,
     types::v0::transport::{
-        DestroyDrClusterPair, DisableDrVolume, DrVolume, GetDrClusterPair, GetDrVolume,
+        DestroyDrClusterPair, DisableDrVolume, DrVolume, GetDrClusterPair, GetDrPoint, GetDrVolume,
+        ListDrPoints,
     },
 };
 use tonic::Response;
@@ -174,5 +178,42 @@ impl dr_grpc_server::DrGrpc for DrServer {
         Ok(Response::new(dr::DisableVolumeReply {
             error: result.err().map(Into::into),
         }))
+    }
+
+    async fn list_points(
+        &self,
+        request: tonic::Request<dr::ListPointsRequest>,
+    ) -> Result<tonic::Response<dr::PointsReply>, tonic::Status> {
+        let result = match volume_id("volume", &request.into_inner().volume) {
+            Ok(volume) => self.service.points(&ListDrPoints { volume }, None).await,
+            Err(error) => Err(error),
+        };
+        let reply = match result {
+            Ok(points) => points_reply::Reply::Points(points.into()),
+            Err(error) => points_reply::Reply::Error(error.into()),
+        };
+        Ok(Response::new(dr::PointsReply { reply: Some(reply) }))
+    }
+
+    async fn get_point(
+        &self,
+        request: tonic::Request<dr::GetPointRequest>,
+    ) -> Result<tonic::Response<dr::PointReply>, tonic::Status> {
+        let request = request.into_inner();
+        let result = match volume_id("volume", &request.volume) {
+            Ok(volume) => {
+                let req = GetDrPoint {
+                    volume,
+                    seq: request.seq,
+                };
+                self.service.point(&req, None).await
+            }
+            Err(error) => Err(error),
+        };
+        let reply = match result {
+            Ok(point) => point_reply::Reply::Point(point.into()),
+            Err(error) => point_reply::Reply::Error(error.into()),
+        };
+        Ok(Response::new(dr::PointReply { reply: Some(reply) }))
     }
 }

@@ -2896,6 +2896,73 @@ paths:
           $ref: '#/components/responses/ServerError'
       security:
         - JWT: [ ]
+  '/dr/volumes/{volume_id}/points':
+    get:
+      tags:
+        - DisasterRecovery
+      operationId: get_dr_points
+      description: |-
+        The volume's committed recovery points, oldest first: those of its relationship's
+        source, which are this side's on the source and the peer's on the destination. None
+        until the source has committed one, and on the destination none until the peer has
+        joined. Names only, from one listing of the store; a point's header is a read of its
+        own.
+      parameters:
+        - in: path
+          name: volume_id
+          required: true
+          schema:
+            $ref: '#/components/schemas/VolumeId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DrPitId'
+        '4XX':
+          $ref: '#/components/responses/ClientError'
+        '5XX':
+          $ref: '#/components/responses/ServerError'
+      security:
+        - JWT: [ ]
+  '/dr/volumes/{volume_id}/points/{seq}':
+    get:
+      tags:
+        - DisasterRecovery
+      operationId: get_dr_point
+      description: |-
+        One of the volume's recovery points: its header, not its chunk lists. Not found
+        unless it is committed.
+      parameters:
+        - in: path
+          name: volume_id
+          required: true
+          schema:
+            $ref: '#/components/schemas/VolumeId'
+        - in: path
+          name: seq
+          description: The point's sequence under the source.
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DrPoint'
+        '4XX':
+          $ref: '#/components/responses/ClientError'
+        '5XX':
+          $ref: '#/components/responses/ServerError'
+      security:
+        - JWT: [ ]
 components:
   securitySchemes:
     JWT:
@@ -3166,6 +3233,80 @@ components:
         - policy
         - status
         - observed
+    DrPitId:
+      description: A recovery point's name - the side that wrote it, and its sequence there.
+      type: object
+      properties:
+        writer:
+          description: The end of the relationship that wrote it.
+          allOf:
+            - $ref: '#/components/schemas/DrClusterId'
+        seq:
+          description: Its sequence under that side.
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+        - writer
+        - seq
+    DrPoint:
+      description: |-
+        A recovery point's header: what it was taken from, and how much it holds. Not its
+        chunk lists, which run to millions of entries on a large volume.
+      type: object
+      properties:
+        id:
+          $ref: '#/components/schemas/DrPitId'
+        epoch:
+          description: The writer's epoch when it committed the point.
+          type: integer
+          format: int64
+          minimum: 0
+        volumeSize:
+          description: The volume's size at this point, in bytes.
+          type: integer
+          format: int64
+          minimum: 0
+        chunkSize:
+          description: The writer's unit, in bytes; every offset is a multiple of it.
+          type: integer
+          format: int64
+          minimum: 0
+        allocated:
+          description: Bytes the chunks its cycle changed cover.
+          type: integer
+          format: int64
+          minimum: 0
+        changed:
+          description: How many chunks its cycle changed.
+          type: integer
+          format: int64
+          minimum: 0
+        carried:
+          description: |-
+            How many chunks it carried forward from the point before: zero unless the
+            relationship uploads synthetic fulls.
+          type: integer
+          format: int64
+          minimum: 0
+        snapshot:
+          description: The volume snapshot it was taken from.
+          allOf:
+            - $ref: '#/components/schemas/SnapshotId'
+        replicaSnapshot:
+          description: The replica snapshot actually read.
+          type: string
+          format: uuid
+      required:
+        - id
+        - epoch
+        - volumeSize
+        - chunkSize
+        - allocated
+        - changed
+        - carried
+        - snapshot
+        - replicaSnapshot
     DrState:
       description: |-
         Where a volume's replication stands, derived from its entry whenever it is read.
