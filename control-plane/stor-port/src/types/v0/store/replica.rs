@@ -107,6 +107,9 @@ pub struct ReplicaSpec {
     /// Data encryption.
     #[serde(default)]
     pub encrypted: bool,
+    /// Set when the replica was created as a pool drain spare.
+    #[serde(skip_serializing_if = "super::is_opt_default")]
+    pub spare: Option<transport::ReplicaSpareInfo>,
 }
 
 impl ReplicaSpec {
@@ -145,6 +148,10 @@ impl ReplicaSpec {
     /// Returns the volume owner if applicable.
     pub fn volume_owner(&self) -> Option<&VolumeId> {
         self.owners.volume()
+    }
+    /// Returns true if replica is a spare of ongoing pool drain.
+    pub fn is_spare(&self) -> bool {
+        self.spare.is_some()
     }
 }
 
@@ -215,6 +222,7 @@ mod tests_deserializer {
                     allowed_hosts: vec![],
                     kind: None,
                     encrypted: false,
+                    spare: None,
                 },
             },
             Test {
@@ -241,6 +249,7 @@ mod tests_deserializer {
                     allowed_hosts: vec![],
                     kind: None,
                     encrypted: false,
+                    spare: None,
                 },
             },
         ];
@@ -269,6 +278,7 @@ impl From<ReplicaSpec> for models::ReplicaSpec {
             openapi::apis::Uuid::from(src.uuid),
             src.kind.into_opt(),
             src.encrypted,
+            src.spare.map(Into::into),
         )
     }
 }
@@ -304,6 +314,9 @@ impl SpecTransaction<ReplicaOperation> for ReplicaSpec {
                 }
                 ReplicaOperation::OwnerUpdate(owners) => {
                     self.owners = owners;
+                    if self.owners.volume().is_none() {
+                        self.spare = None;
+                    }
                 }
                 ReplicaOperation::Resize(size) => {
                     self.size = size;
@@ -312,6 +325,9 @@ impl SpecTransaction<ReplicaOperation> for ReplicaSpec {
                 ReplicaOperation::ResizeExt(replica_rsz) => {
                     self.vol_size = replica_rsz.vol_size;
                     self.size = replica_rsz.repl_size;
+                }
+                ReplicaOperation::ClearSpare => {
+                    self.spare = None;
                 }
             }
         }
@@ -336,7 +352,10 @@ impl SpecTransaction<ReplicaOperation> for ReplicaSpec {
     }
 
     fn allow_op_deleting(&mut self, operation: &ReplicaOperation) -> bool {
-        matches!(operation, ReplicaOperation::OwnerUpdate(_))
+        matches!(
+            operation,
+            ReplicaOperation::OwnerUpdate(_) | ReplicaOperation::ClearSpare
+        )
     }
 
     fn log_op(&self, operation: &ReplicaOperation) -> (bool, bool) {
@@ -346,6 +365,7 @@ impl SpecTransaction<ReplicaOperation> for ReplicaSpec {
             ReplicaOperation::Share(_, _) => (true, true),
             ReplicaOperation::Unshare => (true, true),
             ReplicaOperation::OwnerUpdate(_) => (false, true),
+            ReplicaOperation::ClearSpare => (false, true),
             ReplicaOperation::Resize(_) | ReplicaOperation::ResizeExt(_) => (true, true),
         }
     }
@@ -365,6 +385,8 @@ pub enum ReplicaOperation {
     OwnerUpdate(ReplicaOwners),
     Resize(u64),
     ResizeExt(ReplicaRsz),
+    /// Clear the pool drain spare marker.
+    ClearSpare,
 }
 
 /// Replica Resize Operation.
@@ -434,6 +456,7 @@ impl From<&CreateReplica> for ReplicaSpec {
             allowed_hosts: request.allowed_hosts.clone(),
             kind: request.kind.clone(),
             encrypted: request.encrypted.unwrap_or_default(),
+            spare: request.spare.clone(),
         }
     }
 }
@@ -473,6 +496,7 @@ impl From<&SnapshotCloneSpecParams> for CreateReplica {
             allowed_hosts: vec![],
             kind: Some(ReplicaKind::SnapshotClone),
             encrypted: None,
+            spare: None,
         }
     }
 }
@@ -497,6 +521,7 @@ impl From<&SnapshotCloneSpecParams> for ReplicaSpec {
             allowed_hosts: vec![],
             kind: Some(ReplicaKind::SnapshotClone),
             encrypted: false,
+            spare: None,
         }
     }
 }

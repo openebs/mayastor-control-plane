@@ -12,7 +12,7 @@ use crate::{
                 GuardedOperationsHelper, OnCreateFail, OperationSequenceGuard, ResourceSpecsLocked,
                 SpecOperationsHelper,
             },
-            OperationGuardArc, ResourceUid, TraceSpan, TraceStrLog,
+            OperationGuardArc, ResourceUid, TraceSpan, TraceStrLog, UpdateInnerValue,
         },
         scheduling::pool::ENoSpcReplica,
     },
@@ -655,12 +655,16 @@ impl ResourcePublishing for OperationGuardArc<VolumeSpec> {
 
 impl OperationGuardArc<VolumeSpec> {
     /// Record the over-replication request for the volume.
+    /// Refreshes the guard's cached spec so callers reading it see the new request.
     pub(crate) async fn update_over_replication(&mut self, request: OverReplicationRequester) {
         self.lock().metadata.update_over_replication(request);
+        self.update();
     }
     /// Clears the over-replication request of the volume.
+    /// Refreshes the guard's cached spec so callers reading it don't act on the cleared request.
     pub(crate) async fn remove_over_replication(&mut self) {
         self.lock().metadata.remove_over_replication();
+        self.update();
     }
     /// Publish a volume, recording the supplied `target_mode` on the resulting
     /// `target_config`. This is the internal entry point used by callers that
@@ -925,7 +929,7 @@ impl ResourceReplicas for OperationGuardArc<VolumeSpec> {
             volume_move_replica_candidates(registry, self.as_ref(), request.replica()).await?;
 
         let new_replica = self
-            .create_volume_replica_with(registry, candidates)
+            .create_volume_replica_with(registry, candidates, None)
             .await?;
 
         if let Some(nexus_spec) = &self

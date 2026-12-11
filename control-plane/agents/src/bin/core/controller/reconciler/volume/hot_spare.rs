@@ -396,7 +396,7 @@ pub(crate) async fn create_missing_replica(
     count: usize,
 ) -> usize {
     match volume
-        .create_volume_replicas(context.registry(), count)
+        .create_volume_replicas(context.registry(), count, None)
         .await
     {
         Ok(result) => {

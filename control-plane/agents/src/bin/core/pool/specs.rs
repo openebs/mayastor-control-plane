@@ -20,7 +20,7 @@ use stor_port::{
         },
         transport::{
             CreatePool, CreateReplica, NodeId, PoolId, PoolStatus, Replica, ReplicaId,
-            ReplicaOwners, ReplicaStatus,
+            ReplicaOwners, ReplicaStatus, VolumeId,
         },
     },
 };
@@ -237,6 +237,7 @@ impl SpecOperationsHelper for ReplicaSpec {
             }
             ReplicaOperation::Unshare => Ok(()),
             ReplicaOperation::OwnerUpdate(_) => Ok(()),
+            ReplicaOperation::ClearSpare => Ok(()),
             // TODO: Shall we do something here with input size?
             ReplicaOperation::Resize(_) | ReplicaOperation::ResizeExt(_) => Ok(()),
         }?;
@@ -409,6 +410,15 @@ impl ResourceSpecsLocked {
         specs.replicas.get(id).cloned()
     }
 
+    /// Get the pool hosting the replica `id`, if it exists and is owned by the volume.
+    pub(crate) fn volume_replica_pool(&self, volume: &VolumeId, id: &ReplicaId) -> Option<PoolId> {
+        let replica = self.replica_rsc(id)?;
+        let replica = replica.lock();
+        replica
+            .owned_by(volume)
+            .then(|| replica.pool_name().clone())
+    }
+
     /// Get the node where the replica `id` resides on, if it exists.
     pub(crate) fn replica_id_node(&self, id: &ReplicaId) -> Option<NodeId> {
         let specs = self.read();
@@ -517,21 +527,6 @@ impl ResourceSpecsLocked {
             .filter_map(|pool| {
                 let pool = pool.lock();
                 pool.is_drain_cancelled().then(|| pool.id.clone())
-            })
-            .collect::<Vec<_>>();
-        pools
-    }
-
-    /// Returns the ids of the pools whose drain was cancelled and has no moves left to unwind.
-    pub(crate) fn pools_rsc_cancel_finished(&self) -> Vec<PoolId> {
-        let specs = self.read();
-        let pools = specs
-            .pools
-            .to_vec()
-            .iter()
-            .filter_map(|pool| {
-                let pool = pool.lock();
-                pool.drain_cancel_finished().then(|| pool.id.clone())
             })
             .collect::<Vec<_>>();
         pools

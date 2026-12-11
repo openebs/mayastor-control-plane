@@ -11,10 +11,10 @@ use stor_port::{
     types::v0::{
         store::{
             nexus::NexusSpec,
-            pool::{DrainConfig, DrainProgressOp},
+            pool::{DrainConfig, DrainProgressOp, PoolSpec, UnwindSpare},
             volume::{OverReplicationRequester, VolumeSpec},
         },
-        transport::{ReplicaId, VolumeState, VolumeStatus},
+        transport::{ReplicaId, ReplicaSpareInfo, VolumeState, VolumeStatus},
     },
 };
 use tracing::{error, info};
@@ -30,48 +30,117 @@ pub(crate) async fn check_move_participants(
     let Some(mut drain_cfg) = volume.as_ref().metadata.drain_config() else {
         return;
     };
-    let Some(spare) = drain_cfg.spare() else {
-        return;
-    };
-    let moving_replica_exist = context
-        .specs()
-        .volume_replicas(volume.uuid())
-        .iter()
-        .any(|replica| replica.lock().uuid == drain_cfg.moving_replica);
-    if !moving_replica_exist {
-        volume.info_span(|| {
-            info!(
-                replica.uuid = %spare,
-                pool.id = %drain_cfg.pool,
-                "Moving replica already removed from the volume"
-            )
-        });
-        remove_replica_move(context, drain_cfg, volume).await;
-        return;
-    }
-    let exists = context
-        .specs()
-        .volume_replicas(volume.uuid())
-        .iter()
-        .any(|replica| replica.lock().uuid == *spare);
-    if !exists {
-        if drain_cfg.drain_cancelled() {
-            // Drain cancelled and its spare is gone: end the move instead of placing a new spare.
+    if let Ok(Some(pool)) = context.specs().pool_guard(&drain_cfg.pool).await.as_mut() {
+        let moving_replica_in_volume = context
+            .specs()
+            .replica_rsc(&drain_cfg.moving_replica)
+            .is_some_and(|replica| replica.lock().owned_by(volume.uuid()));
+        if !moving_replica_in_volume {
             volume.info_span(|| {
+                info!(
+                    replica.uuid = %drain_cfg.moving_replica,
+                    pool.id = %drain_cfg.pool,
+                    "Moving replica already removed from the volume"
+                )
+            });
+            remove_replica_move(context, drain_cfg, volume, pool).await;
+            return;
+        }
+        // A spare may have been created without its id making it into the drain spec, eg: the core
+        // agent crashed in between. The replica spec carries a marker so we can adopt it here.
+        if drain_cfg.spare_not_placed() && !drain_cfg.unsafe_evict() {
+            let unrecorded_spare = context
+                .specs()
+                .volume_replicas_cln(volume.uuid())
+                .into_iter()
+                .find(|replica| {
+                    replica.spare.as_ref().is_some_and(|spare| {
+                        spare.pool == drain_cfg.pool
+                            && spare.moving_replica == drain_cfg.moving_replica
+                    })
+                });
+            if let Some(replica) = unrecorded_spare {
+                volume.info_span(|| {
+                    info!(
+                        replica.uuid = %replica.uuid,
+                        pool.id = %drain_cfg.pool,
+                        "Adopting spare replica which was not recorded in the drain config"
+                    )
+                });
+                drain_cfg.update_spare(Some(replica.uuid));
+                update_replica_move(context, drain_cfg.clone(), volume, pool).await;
+            }
+        }
+        let pool_cancelled = context
+            .specs()
+            .pool(&drain_cfg.pool)
+            .is_ok_and(|pool| pool.is_drain_cancelled());
+        if pool_cancelled && !drain_cfg.drain_cancelled() {
+            if drain_cfg.spare_not_placed() {
+                volume.info_span(|| {
+                    info!(
+                        pool.id = %drain_cfg.pool,
+                        "Drain cancelled, spare not placed, removing the replica move"
+                    )
+                });
+                remove_replica_move(context, drain_cfg, volume, pool).await;
+                return;
+            }
+            volume.info_span(|| {
+                info!(
+                    pool.id = %drain_cfg.pool,
+                    "Drain cancelled, spare placed, unwinding it"
+                )
+            });
+            drain_cfg.unwind_spare = Some(UnwindSpare::Cancelled);
+            volume
+                .update_over_replication(OverReplicationRequester::PoolDrain(drain_cfg.clone()))
+                .await;
+        }
+        let Some(spare) = drain_cfg.spare().cloned() else {
+            return;
+        };
+        let Some(spare_pool) = context.specs().volume_replica_pool(volume.uuid(), &spare) else {
+            if drain_cfg.drain_cancelled() {
+                // Drain cancelled and its spare is not part of volume: end the move instead of
+                // placing a new spare.
+                volume.info_span(|| {
                 info!(
                     replica.uuid = %spare,
                     pool.id = %drain_cfg.pool,
                     "Drain cancelled and spare replica no longer exists, ending the replica move"
                 )
             });
-            remove_replica_move(context, drain_cfg, volume).await;
+                remove_replica_move(context, drain_cfg, volume, pool).await;
+                return;
+            }
+            volume.info_span(|| {
+            info!(replica.uuid = %spare, "Spare replica no longer exists, removing it from the replica move")
+        });
+            drain_cfg.remove_spare();
+            update_replica_move(context, drain_cfg, volume, pool).await;
+            return;
+        };
+        if drain_cfg.unwind_spare.is_some() {
             return;
         }
-        volume.warn_span(|| {
-            tracing::warn!(replica.uuid = %spare, "Spare replica no longer exists, removing it from the replica move")
-        });
-        drain_cfg.remove_spare();
-        update_replica_move(context, drain_cfg, volume).await;
+        let spare_pool_draining = context
+            .specs()
+            .pool(&spare_pool)
+            .is_ok_and(|pool| pool.drain_state().is_some() && !pool.is_drain_cancelled());
+        if spare_pool_draining {
+            volume.info_span(|| {
+                info!(
+                    pool.id = %spare_pool,
+                    replica.uuid = %spare,
+                    "Pool hosting the spare replica is being drained, unwinding it"
+                )
+            });
+            drain_cfg.unwind_spare = Some(UnwindSpare::Respare);
+            volume
+                .update_over_replication(OverReplicationRequester::PoolDrain(drain_cfg))
+                .await;
+        }
     }
 }
 
@@ -83,40 +152,47 @@ pub(crate) async fn create_spare_replica(
     mut drain_cfg: Option<DrainConfig>,
     nexus: Option<&mut OperationGuardArc<NexusSpec>>,
 ) -> PollResult {
-    if let Some(drain_cfg) = drain_cfg.as_mut() {
+    let Some(drain_cfg) = drain_cfg.as_mut() else {
+        return Ok(PollerState::Idle);
+    };
+    if let Ok(Some(pool)) = context.specs().pool_guard(&drain_cfg.pool).await.as_mut() {
+        if pool.as_ref().is_drain_cancelled() {
+            return Ok(PollerState::Idle);
+        }
         if drain_cfg.placement_started_at.is_none() {
             drain_cfg.update_placement_started_at();
-            update_replica_move(context, drain_cfg.clone(), volume).await;
+            update_replica_move(context, drain_cfg.clone(), volume, pool).await;
         }
-    }
-    match volume.create_volume_replicas(context.registry(), 1).await {
-        Ok(result) => {
-            if let Some(replica) = result.first() {
-                volume
-                    .info_span(|| tracing::info!(replica.uuid = %replica, "Spare replica created"));
 
-                if let Some(drain_cfg) = drain_cfg.as_mut() {
+        let spare_info = ReplicaSpareInfo {
+            pool: drain_cfg.pool.clone(),
+            moving_replica: drain_cfg.moving_replica.clone(),
+        };
+        match volume
+            .create_volume_replicas(context.registry(), 1, Some(spare_info))
+            .await
+        {
+            Ok(result) => {
+                if let Some(replica) = result.first() {
+                    volume.info_span(
+                        || tracing::info!(replica.uuid = %replica, "Spare replica created"),
+                    );
                     drain_cfg.update_spare(Some(replica.clone()));
-                    update_replica_move(context, drain_cfg.clone(), volume).await;
+                    update_replica_move(context, drain_cfg.clone(), volume, pool).await;
+                    return Ok(PollerState::Idle);
+                } else {
+                    return evict_if_applicable(context, drain_cfg.clone(), nexus, volume, pool)
+                        .await;
                 }
-                Ok(PollerState::Idle)
-            } else {
-                volume.debug("Spare replica not placed, none was created");
-                if let Some(drain_cfg) = drain_cfg {
-                    return evict_if_applicable(context, drain_cfg, nexus, volume).await;
-                }
-                Ok(PollerState::Idle)
             }
-        }
-        Err(error) => {
-            let reason = error.full_string();
-            volume.debug(&format!("Spare replica not placed: {reason}"));
-            if let Some(drain_cfg) = drain_cfg {
-                return evict_if_applicable(context, drain_cfg, nexus, volume).await;
+            Err(error) => {
+                let reason = error.full_string();
+                volume.debug(&format!("Spare replica not placed: {reason}"));
+                return evict_if_applicable(context, drain_cfg.clone(), nexus, volume, pool).await;
             }
-            Ok(PollerState::Idle)
         }
     }
+    Ok(PollerState::Idle)
 }
 
 /// Checks if the moving replica has to be evicted based on eviction policy.
@@ -125,16 +201,9 @@ async fn evict_if_applicable(
     drain_cfg: DrainConfig,
     nexus: Option<&mut OperationGuardArc<NexusSpec>>,
     volume: &mut OperationGuardArc<VolumeSpec>,
+    pool: &mut OperationGuardArc<PoolSpec>,
 ) -> PollResult {
-    let Ok(evict_now) = context
-        .specs()
-        .guarded_pool(&drain_cfg.pool)
-        .await
-        .map(|pool| pool.as_ref().evict_now(drain_cfg.placement_started_at))
-    else {
-        return Ok(PollerState::Idle);
-    };
-    if !evict_now {
+    if !pool.as_ref().evict_now(drain_cfg.placement_started_at) {
         return Ok(PollerState::Idle);
     }
     let moving_replica = drain_cfg.moving_replica();
@@ -149,7 +218,7 @@ async fn evict_if_applicable(
                 pool.id = %drain_cfg.pool,
                 "Destroying moving replica without a spare as duration to schedule spare has elapsed"
             );
-            destroy_moving_replica(nexus, volume, context, moving_replica).await
+            destroy_moving_replica(nexus, volume, context, moving_replica, pool).await
         }
         _ => Ok(PollerState::Busy),
     }
@@ -184,6 +253,7 @@ async fn destroy_moving_replica(
     volume: &mut OperationGuardArc<VolumeSpec>,
     context: &PollContext,
     moving_replica: &ReplicaId,
+    pool: &mut OperationGuardArc<PoolSpec>,
 ) -> PollResult {
     let removed = remove_replica(nexus, volume, context, moving_replica).await;
     if let Err(error) = &removed {
@@ -198,7 +268,7 @@ async fn destroy_moving_replica(
     } else {
         let drain_cfg = volume.as_ref().metadata.drain_config();
         if let Some(drain_cfg) = drain_cfg {
-            remove_replica_move(context, drain_cfg.clone(), volume).await;
+            remove_replica_move(context, drain_cfg.clone(), volume, pool).await;
         }
     }
     Ok(PollerState::Idle)
@@ -209,21 +279,43 @@ async fn update_replica_move(
     context: &PollContext,
     drain_cfg: DrainConfig,
     volume: &mut OperationGuardArc<VolumeSpec>,
+    pool: &mut OperationGuardArc<PoolSpec>,
 ) {
-    if let Ok(Some(mut pool)) = context.specs().pool_guard(&drain_cfg.pool).await {
-        let request = DrainProgressOp::UpdateReplicaMove(drain_cfg.clone());
-        if let Err(err) = pool.update_drain_state(context.registry(), request).await {
-            error!(
-                pool.id = %pool.id(),
-                error = %err,
-                "Failed to update drain config"
-            );
-        } else {
-            info!(pool.id = %pool.id(), "Drain config updated successfully");
-            let requester = OverReplicationRequester::PoolDrain(drain_cfg.clone());
-            volume.update_over_replication(requester).await;
-        }
+    let request = DrainProgressOp::UpdateReplicaMove(drain_cfg.clone());
+    if let Err(error) = pool.update_drain_state(context.registry(), request).await {
+        error!(
+            pool.id = %pool.id(),
+            %error,
+            "Failed to update drain config"
+        );
+    } else {
+        info!(pool.id = %pool.id(), "Drain config updated successfully");
+        let requester = OverReplicationRequester::PoolDrain(drain_cfg.clone());
+        volume.update_over_replication(requester).await;
     }
+}
+
+/// Clears the spare marker from every replica of the volume which was created as a spare for
+/// this drain.
+async fn clear_spare_markers(
+    context: &PollContext,
+    drain_cfg: &DrainConfig,
+    volume: &OperationGuardArc<VolumeSpec>,
+) -> Result<(), SvcError> {
+    let spares = context
+        .specs()
+        .volume_replicas_cln(volume.uuid())
+        .into_iter()
+        .filter(|replica| {
+            replica.spare.as_ref().is_some_and(|spare| {
+                spare.pool == drain_cfg.pool && spare.moving_replica == drain_cfg.moving_replica
+            })
+        });
+    for replica in spares {
+        let mut guard = context.specs().replica(&replica.uuid).await?;
+        guard.clear_spare(context.registry()).await?;
+    }
+    Ok(())
 }
 
 /// Removes the move config from Persisted pool metadata and then volume metadata.
@@ -231,19 +323,30 @@ async fn remove_replica_move(
     context: &PollContext,
     drain_cfg: DrainConfig,
     volume: &mut OperationGuardArc<VolumeSpec>,
+    pool: &mut OperationGuardArc<PoolSpec>,
 ) {
-    if let Ok(Some(mut pool)) = context.specs().pool_guard(&drain_cfg.pool).await {
-        let request = DrainProgressOp::RemoveReplicaMove(drain_cfg.clone());
-        if let Err(err) = pool.update_drain_state(context.registry(), request).await {
-            error!(
-                pool.id = %pool.id(),
-                error = %err,
-                "Failed to remove move config"
-            );
-        } else {
-            info!(pool.id = %pool.id(), "Move config removed successfully");
-            volume.remove_over_replication().await;
-        }
+    // The spare marker on the replica spec must go first. If we fail (or crash) after this the
+    // drain config is still around and the next poll retries.
+    if let Err(error) = clear_spare_markers(context, &drain_cfg, volume).await {
+        volume.warn_span(|| {
+            tracing::warn!(
+                pool.id = %drain_cfg.pool,
+                error = %error.full_string(),
+                "Failed to clear the spare marker from the replica spec, will retry"
+            )
+        });
+        return;
+    }
+    let request = DrainProgressOp::RemoveReplicaMove(drain_cfg.clone());
+    if let Err(err) = pool.update_drain_state(context.registry(), request).await {
+        error!(
+            pool.id = %pool.id(),
+            error = %err,
+            "Failed to remove move config"
+        );
+    } else {
+        info!(pool.id = %pool.id(), "Move config removed successfully");
+        volume.remove_over_replication().await;
     }
 }
 
@@ -282,7 +385,10 @@ pub(crate) async fn handle_drain_replica_move(
             "Removing the moving replica: its spare replica is healthy, so the move has completed"
         );
     }
-    destroy_moving_replica(nexus, volume, context, moving_replica).await
+    if let Ok(Some(pool)) = context.specs().pool_guard(&config.pool).await.as_mut() {
+        return destroy_moving_replica(nexus, volume, context, moving_replica, pool).await;
+    }
+    Ok(PollerState::Idle)
 }
 
 /// Asks the replica removal scheduler whether the moving replica is the one it would remove from

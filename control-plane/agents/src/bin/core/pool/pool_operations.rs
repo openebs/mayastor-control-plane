@@ -368,17 +368,18 @@ impl OperationGuardArc<PoolSpec> {
         for replica in replicas {
             let (replica_id, volume_id) = {
                 let replica = replica.lock();
+                if !replica.is_spare() {
+                    continue;
+                }
                 match replica.volume_owner() {
                     Some(volume_id) => (replica.uuid.clone(), volume_id.clone()),
                     None => continue,
                 }
             };
-            let Ok(mut volume_guard) = registry.specs().volume(&volume_id).await else {
+            let Ok(mut volume_guard) = registry.specs().volume_without_wait(&volume_id).await
+            else {
                 continue;
             };
-            if !volume_guard.as_ref().is_spare_replica(&replica_id) {
-                continue;
-            }
             let Some(mut drain_cfg) = volume_guard.as_ref().metadata.drain_config() else {
                 continue;
             };
@@ -407,7 +408,11 @@ impl OperationGuardArc<PoolSpec> {
             None => return,
         };
         for record_cfg in moves {
-            let Ok(mut volume_guard) = registry.specs().volume(&record_cfg.volume).await else {
+            let Ok(mut volume_guard) = registry
+                .specs()
+                .volume_without_wait(&record_cfg.volume)
+                .await
+            else {
                 continue;
             };
             // Prefer the volume's runtime config, as it is the most up to date.
@@ -416,7 +421,13 @@ impl OperationGuardArc<PoolSpec> {
                 .metadata
                 .drain_config()
                 .unwrap_or(record_cfg);
-            if drain_cfg.spare_not_placed() {
+            if drain_cfg.spare_not_placed()
+                && !registry
+                    .specs()
+                    .volume_replicas_cln(volume_guard.uuid())
+                    .iter()
+                    .any(|r| r.spare.is_some())
+            {
                 tracing::info!(
                     pool.id = %self.id(),
                     volume.uuid = %drain_cfg.volume,

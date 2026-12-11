@@ -259,10 +259,19 @@ async fn drain_moves_replica_to_spare(cluster: &Cluster) {
     let source = volume_pools(cluster, &volume).await.remove(0);
     start_drain(cluster, &source, models::PoolDrainReq::default()).await;
 
+    let mut spare_replica = None;
     let mut max_replicas = 0;
     let start = std::time::Instant::now();
     loop {
         max_replicas = max_replicas.max(volume_replicas(cluster, &volume).await.len());
+        if spare_replica.is_none() {
+            for spec in volume_replica_specs(cluster, &volume).await {
+                if let Some(spare) = spec.spare {
+                    assert_eq!(spare.pool, source, "Spare must point at the drained pool");
+                    spare_replica = Some(spec.uuid);
+                }
+            }
+        }
         let state = drain_state(cluster, &source).await;
         if state.is_some_and(|s| s.phase == PoolDrainPhase::Drained) {
             break;
@@ -278,6 +287,19 @@ async fn drain_moves_replica_to_spare(cluster: &Cluster) {
     assert_eq!(
         max_replicas, 3,
         "Expected exactly one extra replica during the move, saw at most {max_replicas}"
+    );
+
+    // The spare replica was marked in its spec while the move was in progress, and the marker is
+    // gone once the drain has completed.
+    let spare_replica = spare_replica.expect("The spare replica spec must carry a spare marker");
+    let specs = volume_replica_specs(cluster, &volume).await;
+    assert!(
+        specs.iter().any(|r| r.uuid == spare_replica),
+        "The spare replica must be part of the volume: {specs:?}"
+    );
+    assert!(
+        specs.iter().all(|r| r.spare.is_none()),
+        "No replica may keep a spare marker after the drain: {specs:?}"
     );
 
     let state = drain_state(cluster, &source).await.unwrap();
@@ -950,32 +972,9 @@ async fn drain_keeps_moving_replica_while_unrelated_faulted_and_spare_online(clu
     })
     .await;
 
-    // Wait for R4 to be added to the nexus, where it rebuilds from R2.
-    let start = std::time::Instant::now();
-    loop {
-        let vol = cluster
-            .rest_v00()
-            .volumes_api()
-            .get_volume(&volume_id)
-            .await
-            .unwrap();
-        let added = vol.state.target.as_ref().is_some_and(|target| {
-            target
-                .children
-                .iter()
-                .any(|c| c.uri.contains(&r4.uuid.to_string()))
-        });
-        if added {
-            break;
-        }
-        assert!(
-            start.elapsed() < DRAIN_TIMEOUT,
-            "Timeout waiting for the spare to be added to the nexus"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    // Bring down R1 and R3 while R4 is rebuilding from R2.
+    // Bring down R1 and R3 as soon as R4 is placed, before it is attached to the nexus. Waiting
+    // for the attach is racy: the rebuild of a small replica completes in ~100ms, and the move
+    // would then legitimately complete before R1 and R3 go down.
     cluster.composer().stop(&r1.node).await.unwrap();
     cluster.composer().stop(&r3.node).await.unwrap();
     wait_child_not_online(cluster, &volume_id, &r1.uuid).await;
@@ -983,7 +982,11 @@ async fn drain_keeps_moving_replica_while_unrelated_faulted_and_spare_online(clu
 
     // If the move already completed we lost the race against the rebuild: fail clearly.
     assert!(
-        has_drain_spec(cluster, &r3.pool).await,
+        has_drain_spec(cluster, &r3.pool).await
+            && volume_replica_specs(cluster, &volume_id)
+                .await
+                .iter()
+                .any(|r| r.uuid == r3.uuid),
         "The move completed before R1 and R3 faulted, the test lost the race"
     );
 

@@ -5473,6 +5473,8 @@ components:
         encrypted:
           description: Data Encryption.
           type: boolean
+        spare:
+          $ref: '#/components/schemas/ReplicaSpare'
       required:
         - managed
         - owners
@@ -5483,6 +5485,19 @@ components:
         - thin
         - uuid
         - encrypted
+    ReplicaSpare:
+      description: |-
+        Set when the replica was created as a spare for a pool drain, identifying the pool being
+        drained and the replica being moved off it. Absent for any other replica.
+      type: object
+      properties:
+        pool:
+          $ref: '#/components/schemas/PoolId'
+        moving_replica:
+          $ref: '#/components/schemas/ReplicaId'
+      required:
+        - pool
+        - moving_replica
     VolumeSpec:
       example:
         num_replicas: 2

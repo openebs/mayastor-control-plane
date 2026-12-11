@@ -238,6 +238,14 @@ message GetReplicasRequest {
   }
 }
 
+// Marks a replica as the spare of a pool drain move.
+message ReplicaSpare {
+  // The pool being drained.
+  string pool = 1;
+  // The replica which is being moved off the draining pool.
+  string moving_replica = 2;
+}
+
 // Replica information
 message ReplicaSpec {
   // name of the replica
@@ -270,6 +278,8 @@ message ReplicaSpec {
   optional ReplicaKind kind = 12;
   // Data encryption.
   optional bool encrypted = 13;
+  // Set when the replica is the spare of a pool drain move.
+  optional ReplicaSpare spare = 16;
 }
 
 // Service for managing replicas
