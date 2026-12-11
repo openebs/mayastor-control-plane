@@ -29,6 +29,7 @@
 
 use crate::{
     error::{Error, MalformedError, RefusedError, Result, UnencodablePointSnafu},
+    side::last_segment,
     Checksum, ChunkRef, DrStore, HashAlgorithm, Layout, PitId, Side, VERSION,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -118,19 +119,9 @@ pub enum PointError {
     Full { reason: String },
 }
 
-impl HashAlgorithm {
-    /// Bytes in the digest it names a chunk with.
-    pub fn width(self) -> usize {
-        match self {
-            Self::Blake3 => 32,
-            Self::Blake2b512 => 64,
-        }
-    }
-
-    /// Bytes in one record of a packed chunk list.
-    pub fn record(self) -> usize {
-        OFFSET + self.width()
-    }
+/// Bytes in one record of a packed chunk list: the offset, then the digest.
+fn record_len(hash: HashAlgorithm) -> usize {
+    OFFSET + hash.width()
 }
 
 /// The header as written: the fields, and the list beside them in whichever form.
@@ -390,7 +381,7 @@ impl From<Vec<ChunkRef>> for DrPitFull {
 ///
 /// Refuses a digest of another width, which a reader would split at the wrong place.
 pub fn pack(entries: &[ChunkRef], hash: HashAlgorithm) -> Result<Vec<u8>, PointError> {
-    let mut packed = Vec::with_capacity(entries.len() * hash.record());
+    let mut packed = Vec::with_capacity(entries.len() * record_len(hash));
     for ChunkRef { offset, checksum } in entries {
         let digest = checksum.digest();
         if digest.len() != hash.width() {
@@ -410,7 +401,7 @@ pub fn pack(entries: &[ChunkRef], hash: HashAlgorithm) -> Result<Vec<u8>, PointE
 /// Packed records back into a chunk list. Anything but a whole number of them is
 /// refused, never read as a shorter list.
 pub fn unpack(packed: &[u8], hash: HashAlgorithm) -> Result<Vec<ChunkRef>, PointError> {
-    let record = hash.record();
+    let record = record_len(hash);
     if !packed.len().is_multiple_of(record) {
         return LengthSnafu {
             len: packed.len(),
@@ -476,6 +467,30 @@ pub trait Points: DrStore {
         self.put(&layout.point(&side.cluster, &side.uid, seq), data)
             .await
             .map(|_| ())
+    }
+
+    /// Every sequence a side has a point's subtree under, ascending.
+    ///
+    /// One delimited listing of the side's `pits/`, so it costs a name per point and
+    /// not one per chunk under them. A subtree is not a commit: a cycle in progress
+    /// writes under its sequence before it writes the point, so a caller after the
+    /// committed points bounds this by the side's `head`. A name under `pits/` that is
+    /// not a sequence is refused, since nothing but this layout writes there.
+    async fn point_seqs(&self, layout: &Layout, side: &Side) -> Result<Vec<u64>> {
+        let pits = layout.pits(&side.cluster, &side.uid);
+        let mut seqs = self
+            .list_dirs(&pits)
+            .await?
+            .into_iter()
+            .map(|dir| {
+                last_segment(&dir)
+                    .parse()
+                    .map_err(|_| Error::malformed(&dir, MalformedError::NotASeq))
+            })
+            .collect::<Result<Vec<u64>>>()?;
+        // The padding sorts them already, on a store that lists in key order.
+        seqs.sort_unstable();
+        Ok(seqs)
     }
 
     /// A side's point, if it has published one under that sequence. As for the side

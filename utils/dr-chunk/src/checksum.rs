@@ -1,5 +1,6 @@
 //! What names a chunk.
 
+use crate::{error::UnhashableSnafu, ChunkError, HashAlgorithm};
 use snafu::Snafu;
 use std::{fmt, str::FromStr};
 
@@ -8,7 +9,7 @@ const BITS256: usize = 32;
 /// Bytes in a 512-bit digest.
 const BITS512: usize = 64;
 
-/// The digest of a chunk's uncompressed contents, which is both its key and its
+/// The digest of a chunk's plain contents, which is both its key and its
 /// integrity check.
 ///
 /// One variant per digest width: BLAKE3, the default `hashAlgorithm`, is 256 bits, and
@@ -38,12 +39,32 @@ pub enum ChecksumError {
 }
 
 impl Checksum {
+    /// The name of a chunk with these plain contents, under `hash`.
+    pub fn of(hash: HashAlgorithm, plain: &[u8]) -> Result<Self, ChunkError> {
+        match hash {
+            HashAlgorithm::Blake3 => Ok(Self::from(*blake3::hash(plain).as_bytes())),
+            HashAlgorithm::Blake2b512 => UnhashableSnafu { hash }.fail(),
+        }
+    }
+
     /// The digest itself.
     pub fn digest(&self) -> &[u8] {
         match self {
             Self::Bits256(digest) => digest,
             Self::Bits512(digest) => digest,
         }
+    }
+
+    /// `<aa>/<bb>/<checksum>`: what a chunk is filed under in the bucket, the first two
+    /// bytes of the digest as two levels of hex, then the checksum.
+    ///
+    /// Fixed by the bucket layout, since it is in every chunk key. Two levels of 256
+    /// give 65,536 shards; one level of 65,536 would put more entries under a single
+    /// prefix than a delimited listing returns in a page. Being cut from a hash, the
+    /// shards fill evenly. Every digest is at least 32 bytes, so both are there.
+    pub fn sharded(&self) -> String {
+        let (aa, bb) = (self.digest()[0], self.digest()[1]);
+        format!("{aa:02x}/{bb:02x}/{self}")
     }
 }
 

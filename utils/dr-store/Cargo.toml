@@ -5,6 +5,8 @@ version = "1.0.0"
 edition = "2021"
 
 [dependencies]
+# What names a chunk, and how one is framed.
+dr-chunk = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }

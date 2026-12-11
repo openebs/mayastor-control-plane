@@ -154,6 +154,8 @@ pub enum MalformedError {
     OtherPoint { writer: String, seq: u64 },
     #[snafu(display("it carried {carried} chunks and has no full"))]
     NoFull { carried: u64 },
+    #[snafu(display("it is not named by a point's sequence"))]
+    NotASeq,
 }
 
 impl From<ConfigError> for Error {

@@ -14,7 +14,7 @@
 
 use crate::{
     error::{Error, MalformedError, RefusedError, Result, UnencodableDocumentSnafu},
-    Checksum, DrStore, Layout,
+    Checksum, DrStore, HashAlgorithm, Layout,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -207,16 +207,6 @@ pub enum UploadFormat {
     SyntheticFull,
 }
 
-/// The function whose digest names a chunk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum HashAlgorithm {
-    /// 32-byte names. The default.
-    Blake3,
-    /// 64-byte names.
-    Blake2b512,
-}
-
 /// Names a point: the side that wrote it and its sequence there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PitId {
@@ -361,7 +351,7 @@ pub(crate) async fn read<T: DeserializeOwned>(
 }
 
 /// The last segment of a listed prefix, which comes back with its trailing separator.
-fn last_segment(prefix: &str) -> &str {
+pub(crate) fn last_segment(prefix: &str) -> &str {
     let prefix = prefix.trim_end_matches('/');
     prefix.rsplit('/').next().unwrap_or(prefix)
 }

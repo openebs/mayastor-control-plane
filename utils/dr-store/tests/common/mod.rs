@@ -444,6 +444,36 @@ pub async fn points(store: &dyn DrStore) {
         assert!(matches!(error, Error::Malformed { .. }), "{seq}: {error}");
     }
 
+    // Listed by sequence, ascending, by one delimited listing. A subtree with no point
+    // yet, as a cycle in progress leaves one, is listed too: a caller after the
+    // committed points bounds this by the side's head.
+    store
+        .put(
+            &layout.point_chunk("east", "uid-1", 10, &checksum()),
+            bytes("chunk"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.point_seqs(layout, &east).await.unwrap(),
+        vec![3, 4, 5, 6, 10]
+    );
+    assert_eq!(
+        store.point_seqs(layout, &west).await.unwrap(),
+        Vec::<u64>::new()
+    );
+    // Nothing but the layout writes under pits/, so a name that is not a sequence is
+    // malformed rather than skipped.
+    store
+        .put(
+            &format!("{}junk/point", layout.pits("east", "uid-1")),
+            bytes("{}"),
+        )
+        .await
+        .unwrap();
+    let error = store.point_seqs(layout, &east).await.unwrap_err();
+    assert!(matches!(error, Error::Malformed { .. }), "{error}");
+
     for entry in store.list(layout.root()).await.unwrap() {
         store.delete(entry.location.as_ref()).await.unwrap();
     }
