@@ -305,7 +305,10 @@ pub enum SvcError {
     },
     #[snafu(display("{kind} Resource id {id} needs to be reconciled. Please retry"))]
     NotReady { kind: ResourceKind, id: String },
-    #[snafu(display("{kind} Resource id {id} still in use"))]
+    #[snafu(display(
+        "{kind} Resource id {id} still in use{}",
+        if matches!(kind, ResourceKind::Pool) { ", consider draining it first" } else { "" }
+    ))]
     InUse { kind: ResourceKind, id: String },
     #[snafu(display("{kind} Resource id {id} already exists"))]
     AlreadyExists { kind: ResourceKind, id: String },
