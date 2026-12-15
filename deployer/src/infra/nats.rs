@@ -23,7 +23,7 @@ impl ComponentAction for Nats {
             cfg
         } else {
             cfg.add_container_spec(
-                ContainerSpec::from_image("nats", "nats:2.9.20")
+                ContainerSpec::from_image("nats", "registry.access.redhat.com/hi/nats:2.15.3")
                     .with_cmd(&OsString::from("-js"))
                     .with_portmap("4222", "4222"),
             )
