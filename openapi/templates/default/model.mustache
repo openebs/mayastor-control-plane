@@ -56,9 +56,13 @@ pub enum {{{classname}}} {
 {{!-- for non-enum schemas --}}
 {{^isEnum}}
 {{^discriminator}}
+{{!-- x-no-derive-dbg: the model's Debug is written by hand, in lib.mustache.
+      x-redact-dbg: the model's Debug is generated below, and prints a property whose format
+      is password as redacted, so a secret never reaches a log by way of a Debug. --}}
 {{#description}}/// {{{description}}}{{/description}}{{^oneOf}}{{#vendorExtensions}}{{#x-no-derive-dbg}}
-#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]{{/x-no-derive-dbg}}{{^x-no-derive-dbg}}
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]{{/x-no-derive-dbg}}{{/vendorExtensions}}{{^vendorExtensions}}
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]{{/x-no-derive-dbg}}{{^x-no-derive-dbg}}{{#x-redact-dbg}}
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]{{/x-redact-dbg}}{{^x-redact-dbg}}
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]{{/x-redact-dbg}}{{/x-no-derive-dbg}}{{/vendorExtensions}}{{^vendorExtensions}}
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]{{/vendorExtensions}}
 pub struct {{{classname}}} {
 {{#vars}}
@@ -67,7 +71,15 @@ pub struct {{{classname}}} {
     pub {{{name}}}: {{#required}}{{#isNullable}}Option<{{/isNullable}}{{/required}}{{^required}}Option<{{/required}}{{#isEnum}}{{#isArray}}{{#uniqueItems}}std::collections::HashSet<{{/uniqueItems}}{{^uniqueItems}}Vec<{{/uniqueItems}}{{/isArray}}{{{enumName}}}{{#isArray}}>{{/isArray}}{{/isEnum}}{{^isEnum}}{{{dataType}}}{{/isEnum}}{{#required}}{{#isNullable}}>{{/isNullable}}{{/required}}{{^required}}>{{/required}},
 {{/vars}}
 }
-
+{{#vendorExtensions}}{{#x-redact-dbg}}
+impl std::fmt::Debug for {{{classname}}} {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("{{{classname}}}")
+            {{#vars}}.field("{{{name}}}", {{#isPassword}}&format_args!("<redacted>"){{/isPassword}}{{^isPassword}}&self.{{{name}}}{{/isPassword}})
+            {{/vars}}.finish()
+    }
+}
+{{/x-redact-dbg}}{{/vendorExtensions}}
 impl {{{classname}}} {
     /// {{{classname}}} using only the required fields
     pub fn new({{#requiredVars}}{{{name}}}: {{#isArray}}impl IntoVec<{{#items}}{{dataType}}{{/items}}>{{/isArray}}{{^isArray}}impl Into<{{#isNullable}}Option<{{/isNullable}}{{#isEnum}}{{{enumName}}}{{/isEnum}}{{^isEnum}}{{{dataType}}}{{/isEnum}}{{#isNullable}}{{/isNullable}}>{{/isArray}}{{^-last}}, {{/-last}}{{/requiredVars}}) -> {{{classname}}} {

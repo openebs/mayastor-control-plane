@@ -27,6 +27,9 @@ fn main() {
             ".v1.dr.PointReply.reply",
             "#[allow(clippy::large_enum_variant)]",
         )
+        // A pair's keys get a hand-written Debug in `crate::dr`, so the secret never reaches a
+        // log by way of a span.
+        .skip_debug(".v1.dr.S3Keys")
         .compile_protos(
             &[
                 "proto/v1/pool/pool.proto",
