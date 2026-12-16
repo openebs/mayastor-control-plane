@@ -134,3 +134,58 @@ fn a_job_never_prints_its_secret() {
     assert!(!printed.contains("hunter2"), "{printed}");
     assert!(!printed.contains("BEGIN CERTIFICATE"), "{printed}");
 }
+
+/// A mover served on a runtime of its own, which dropping kills as a process dying would:
+/// every task with it, every connection closed under the calls on it.
+fn serve_mortal() -> (
+    MoverClient,
+    mpsc::UnboundedReceiver<&'static str>,
+    tokio::runtime::Runtime,
+) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (events, received) = mpsc::unbounded_channel();
+    let fake = Fake {
+        events: Mutex::new(events),
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    runtime.spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tonic::transport::Server::builder()
+            .add_service(MoverServer::new(Arc::new(fake)).into_grpc_server())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+    });
+    let uri: Uri = format!("http://{addr}").parse().unwrap();
+    (MoverClient::new(uri, None).unwrap(), received, runtime)
+}
+
+#[tokio::test]
+async fn a_mover_gone_mid_job_fails_it_as_unavailable() {
+    let (client, mut events, mover) = serve_mortal();
+    let call = tokio::spawn(async move { client.download(DownloadRequest::default()).await });
+    let within = Duration::from_secs(5);
+    let started = tokio::time::timeout(within, events.recv()).await.unwrap();
+    assert_eq!(started, Some("started"));
+
+    mover.shutdown_background();
+    let error = tokio::time::timeout(within, call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, ReplyErrorKind::Unavailable, "{error:?}");
+}
+
+#[tokio::test]
+async fn a_mover_not_there_fails_the_job_as_unavailable() {
+    let (client, _, mover) = serve_mortal();
+    mover.shutdown_background();
+    let error = client.upload(UploadRequest::default()).await.unwrap_err();
+    assert_eq!(error.kind, ReplyErrorKind::Unavailable, "{error:?}");
+}
