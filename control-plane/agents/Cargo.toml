@@ -36,6 +36,10 @@ path = "src/bin/ha/cluster/main.rs"
 name = "agent-dr"
 path = "src/bin/dr/main.rs"
 
+[[bin]]
+name = "dr-mover"
+path = "src/bin/dr-mover/main.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 dr-store = { workspace = true }

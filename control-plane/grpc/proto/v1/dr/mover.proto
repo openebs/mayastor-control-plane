@@ -1,0 +1,229 @@
+syntax = "proto3";
+
+import "v1/misc/common.proto";
+import "google/protobuf/timestamp.proto";
+
+package v1.dr_mover;
+
+
+// The mover beside each io-engine, which moves a volume's data between the engine and the
+// dr store. agent-dr never moves bytes: it starts a job on the mover on the right node,
+// fully specified, and follows it to its end.
+//
+// A job outlives the calls about it. Starting one returns at once; the job runs until it
+// ends, whoever is watching, and a watch that drops is picked up again by watching the same
+// job. A job is identified by what it moves - a point of a relationship, and for a download
+// the replica it goes into - so starting a job already running is that job, not a second one
+// beside it, and a restarted agent-dr finds its jobs again with nothing of its own stored.
+//
+// What a job produces goes to the store, not back over the wire: an upload writes the
+// chunks under chunks/ and, every so many durable chunks, one pits/<seq>/parts/<index>
+// naming them. The parts are how a job started again after a mover restart resumes, and
+// what agent-dr assembles the point from at commit; the job itself reports only totals.
+//
+// The mover keeps its jobs in memory: a restart forgets them, and agent-dr, finding a job
+// not there, starts it again to resume from its parts. An ended job is kept for a while
+// after, so its end can be watched, then forgotten.
+//
+// Errors in a job's end, and in a reply, are a ReplyError, and its kind says what to do:
+// - Unavailable: the engine or the store did not answer. Start the job again.
+// - InvalidArgument: the job is not one the mover can run. Starting it again does not help.
+// - AlreadyExists: the point is being uploaded from a different snapshot.
+// - NotFound: no such job, never started or since forgotten.
+// - Unimplemented: a kind of job not built yet.
+service DrMover {
+  // Start copying a snapshot into the store, or find the job already doing it. A job that
+  // failed or was cancelled starts again, resuming from its parts.
+  rpc StartUpload (UploadRequest) returns (JobReply) {}
+  // Start writing a point from the store into a replica, or find the job already doing it.
+  rpc StartDownload (DownloadRequest) returns (JobReply) {}
+  // Follow a job: the job as it is, then again on every change, until it ends. Watching a
+  // job that already ended answers it once and closes.
+  rpc WatchJob (JobId) returns (stream JobReply) {}
+  // Every job the mover holds, running or ended and not yet forgotten.
+  rpc ListJobs (ListJobsRequest) returns (ListJobsReply) {}
+  // Stop a running job. Its parts stay, for a later start to resume from.
+  rpc CancelJob (JobId) returns (JobReply) {}
+}
+
+// The keys to sign requests to the store with.
+message StoreKeys {
+  // The access key id half of the credential.
+  string access_key_id = 1;
+  // The secret half. Never printed: the generated Debug is replaced with one that prints it
+  // as <redacted>.
+  string secret_access_key = 2;
+}
+
+// A store, resolved.
+//
+// The mover is shared by every relationship on its node, so a job carries the store it is
+// for, and usually the keys to sign with, used for that job alone. A job without keys signs
+// with the mover's own credentials: whatever its environment gives it - the secrets its pod
+// mounts, or failing those the node's instance identity.
+message Store {
+  // Endpoint of the s3 api, scheme included.
+  string endpoint = 1;
+  // Region the request signature is scoped to.
+  string region = 2;
+  // Bucket every key lives in.
+  string bucket = 3;
+  // The keys to sign with: the cycle's identity, never the collector's. Absent, the mover
+  // signs with its own credentials, as above.
+  optional StoreKeys keys = 4;
+  // The certificates of the CAs the store's certificate is signed by, PEM, for a store
+  // whose CA the system does not trust.
+  optional string ca = 5;
+}
+
+// Where in the store a relationship's objects live.
+message Relationship {
+  // Key prefix within the bucket, when it is shared with something else.
+  optional string prefix = 1;
+  // The relationship's id.
+  string dr = 2;
+}
+
+// The function whose digest names a chunk, fixed when a relationship is created.
+enum HashAlgorithm {
+  // 32-byte names.
+  Blake3 = 0;
+  // 64-byte names.
+  Blake2b512 = 1;
+}
+
+// Copy a snapshot into the store.
+message UploadRequest {
+  // The store to copy into.
+  Store store = 1;
+  // Where the relationship lives in it.
+  Relationship relationship = 2;
+  // The point being written, which the parts are kept under: pits/<seq>/parts/.
+  uint64 seq = 3;
+  // The replica snapshot to read, on this mover's node.
+  string snapshot = 4;
+  // Read everything the volume held at the snapshot, rather than only what the snapshot
+  // allocated itself - for a cycle with no earlier point to build on.
+  bool whole_chain = 5;
+  // Bytes in a chunk, fixed for the life of the relationship.
+  uint64 chunk_size = 6;
+  // The function naming the chunks.
+  HashAlgorithm hash = 7;
+}
+
+// Write a point from the store into a replica.
+message DownloadRequest {
+  // The store to copy from.
+  Store store = 1;
+  // Where the relationship lives in it.
+  Relationship relationship = 2;
+  // The point to write.
+  uint64 seq = 3;
+  // The point the replica already holds, so only what differs is fetched. Absent writes
+  // the whole of `seq`.
+  optional uint64 from_seq = 4;
+  // The replica to write into, on this mover's node.
+  string replica = 5;
+  // Bytes in a chunk, fixed for the life of the relationship.
+  uint64 chunk_size = 6;
+  // The function naming the chunks, which each is verified against before it is written.
+  HashAlgorithm hash = 7;
+}
+
+// A job, by what it moves. The engine's rebuild job is named from it too, so that is not
+// started twice either.
+message JobId {
+  // The relationship.
+  string dr = 1;
+  // The point.
+  uint64 seq = 2;
+  oneof kind {
+    // The one upload of the point.
+    Upload upload = 3;
+    // A download of the point, into this replica.
+    string replica = 4;
+  }
+  // An upload: there is one per point, so nothing more names it.
+  message Upload {}
+}
+
+// Ask for every job.
+message ListJobsRequest {}
+
+// Where a job is.
+enum JobState {
+  // Moving data.
+  Running = 0;
+  // Done: everything it moved is durable, and so is every part naming it.
+  Succeeded = 1;
+  // Ended without finishing; the error says why.
+  Failed = 2;
+  // Stopped by CancelJob.
+  Cancelled = 3;
+}
+
+// How far an upload is.
+message UploadProgress {
+  // Bytes read from the engine.
+  uint64 bytes_read = 1;
+  // Bytes put into the store.
+  uint64 bytes_uploaded = 2;
+  // Bytes the store already held, so never transferred.
+  uint64 bytes_deduplicated = 3;
+  // Offsets accounted for in the parts, those resumed from included. Once the job has
+  // succeeded, the number of distinct offsets the parts name, which agent-dr checks the
+  // point it assembles against.
+  uint64 entries = 4;
+  // Parts written under pits/<seq>/parts/, those resumed from included.
+  uint64 parts = 5;
+}
+
+// How far a download is.
+message DownloadProgress {
+  // Chunks the point needs written into the replica.
+  uint64 chunks = 1;
+  // Bytes fetched from the store.
+  uint64 bytes_fetched = 2;
+  // Bytes written into the replica.
+  uint64 bytes_written = 3;
+}
+
+// A job, as it is now.
+message Job {
+  // Which job it is.
+  JobId id = 1;
+  // Where it is.
+  JobState state = 2;
+  // What it is, and how far it got.
+  oneof kind {
+    UploadProgress upload = 3;
+    DownloadProgress download = 4;
+  }
+  // When it started: the last start, when it was started again after failing.
+  google.protobuf.Timestamp started = 5;
+  // When it ended, once it has.
+  optional google.protobuf.Timestamp ended = 6;
+  // Why it failed, when it has.
+  optional common.ReplyError error = 7;
+}
+
+// A job, or why there is none.
+message JobReply {
+  oneof reply {
+    Job job = 1;
+    common.ReplyError error = 2;
+  }
+}
+
+// Every job the mover holds.
+message ListJobsReply {
+  oneof reply {
+    Jobs jobs = 1;
+    common.ReplyError error = 2;
+  }
+}
+
+// Jobs.
+message Jobs {
+  repeated Job jobs = 1;
+}

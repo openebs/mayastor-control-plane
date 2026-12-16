@@ -27,9 +27,14 @@ fn main() {
             ".v1.dr.PointReply.reply",
             "#[allow(clippy::large_enum_variant)]",
         )
-        // A pair's keys get a hand-written Debug in `crate::dr`, so the secret never reaches a
-        // log by way of a span.
+        // A pair's keys, and the mover's job with the store's keys and its CA as kilobytes of
+        // PEM, get a hand-written Debug in `crate::dr` and `crate::dr_mover`, so neither the
+        // secret nor the PEM reaches a log by way of a span.
+        // A mover keys its jobs by what they move; this reaches the types nested in it too.
+        .type_attribute(".v1.dr_mover.JobId", "#[derive(Eq, Hash)]")
         .skip_debug(".v1.dr.S3Keys")
+        .skip_debug(".v1.dr_mover.StoreKeys")
+        .skip_debug(".v1.dr_mover.Store")
         .compile_protos(
             &[
                 "proto/v1/pool/pool.proto",
@@ -49,6 +54,7 @@ fn main() {
                 "proto/v1/node/app_node.proto",
                 "proto/v1/registration/app_node_registration.proto",
                 "proto/v1/dr/dr.proto",
+                "proto/v1/dr/mover.proto",
             ],
             &["proto/"],
         )
