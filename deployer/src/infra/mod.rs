@@ -2,6 +2,7 @@ pub(crate) mod agents;
 #[path = "csi-driver/mod.rs"]
 pub(crate) mod csi_driver;
 pub mod dns;
+mod dr_mover;
 mod elastic;
 mod empty;
 mod etcd;
@@ -487,6 +488,7 @@ impl_component! {
     Rest,           2,
     HaClusterAgent, 2,
     IoEngine,       2,
+    DrMover,        3,
     CsiNode,        3,
     CsiController,  3,
     HaNodeAgent,    3,
