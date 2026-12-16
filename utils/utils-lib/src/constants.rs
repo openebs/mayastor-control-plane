@@ -129,10 +129,8 @@ pub const DEFAULT_DR_AGENT_SERVER_ADDR: &str = "[::]:11700";
 /// The default value to be assigned as dr-agent GRPC client addr if not overridden.
 pub const DEFAULT_DR_AGENT_CLIENT_ADDR: &str = "https://agent-dr:11700";
 
-/// The port a dr mover serves its jobs on, beside the io-engine it moves data for.
-///
-/// agent-dr reaches a node's mover at that node's io-engine address on this port, so it is
-/// the same on every node rather than chosen per mover.
+/// The port a dr mover serves its jobs on, beside the io-engine it moves data for, unless
+/// told otherwise. agent-dr reaches each mover where it registered.
 pub const DEFAULT_DR_MOVER_PORT: u16 = 11701;
 
 /// The default worker threads cap for the api-rest service.

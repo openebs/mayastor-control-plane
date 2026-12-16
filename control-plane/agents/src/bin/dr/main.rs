@@ -1,11 +1,16 @@
 mod bucket;
+mod movers;
 mod service;
 mod store;
 
 use agents::Service;
 use bucket::Buckets;
 use clap::Parser;
-use grpc::{client::CoreClient, operations::dr::server::DrServer};
+use grpc::{
+    client::CoreClient,
+    operations::{dr::server::DrServer, dr_mover::server::MoverRegistryServer},
+};
+use movers::Movers;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tracing::info;
 use utils::{
@@ -38,6 +43,17 @@ struct Cli {
     /// Auto-generate an ephemeral self-signed certificate for the dr-agent gRPC server.
     #[clap(long = "grpc-auto-tls", conflicts_with_all = ["grpc_tls_ca_file", "grpc_tls_cert_file", "grpc_tls_key_file"])]
     grpc_auto_tls: bool,
+
+    /// How often each node's mover renews its registration with this agent. One that misses
+    /// a few renewals is forgotten.
+    #[clap(long, default_value = "10s")]
+    mover_renew: humantime::Duration,
+
+    /// Hand jobs to movers this agent cannot authenticate: over auto-TLS, without TLS, or
+    /// with no CA to check them against. A job carries the store's keys, which then go to
+    /// whatever answers at a mover's address, so this is for development clusters only.
+    #[clap(long)]
+    insecure_movers: bool,
 
     /// The persistent store endpoint (supports the http/https schema).
     #[clap(long, short, default_value = "http://localhost:2379")]
@@ -136,14 +152,33 @@ async fn main() -> anyhow::Result<()> {
         Some(tls) => CoreClient::new_with_tls(cli.core_grpc.clone(), None, tls).await?,
         None => CoreClient::new(cli.core_grpc.clone(), None).await,
     };
+    // Each node's mover is reached where it registered with this agent, over the same TLS as
+    // this agent's own gRPC: its CA, its certificate, or auto-TLS.
+    if cli.insecure_movers {
+        tracing::warn!("Handing jobs, and the store keys in them, to unauthenticated movers");
+    } else if !Movers::authenticated(grpc_tls.as_ref()) {
+        tracing::warn!(
+            "No gRPC TLS CA to authenticate the movers with: every job will be refused, \
+            unless --insecure-movers"
+        );
+    }
+    let movers = Arc::new(Movers::new(
+        grpc_tls.clone(),
+        cli.grpc_auto_tls,
+        cli.insecure_movers,
+        cli.mover_renew.into(),
+    ));
     let dr = service::new(
         &cli.store,
         cli.store_timeout.into(),
         core,
         Buckets::new(cli.s3_credentials_dir.clone(), cli.s3_timeout.into()),
+        movers.clone(),
     )
     .await?;
-    let service = Service::builder().with_service(DrServer::new(Arc::new(dr)).into_grpc_server());
+    let service = Service::builder()
+        .with_service(DrServer::new(Arc::new(dr)).into_grpc_server())
+        .with_service(MoverRegistryServer::new(movers).into_grpc_server());
 
     info!("Starting dr-agent server");
     let result = match (cli.grpc_auto_tls, grpc_tls) {

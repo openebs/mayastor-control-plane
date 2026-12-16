@@ -1,4 +1,4 @@
-use crate::{bucket::Buckets, store::Store};
+use crate::{bucket::Buckets, movers::Movers, store::Store};
 use agents::errors::SvcError;
 use chrono::Utc;
 use grpc::{
@@ -47,6 +47,11 @@ pub(crate) struct Service {
     store: Store,
     core: CoreClient,
     buckets: Buckets,
+    #[expect(
+        dead_code,
+        reason = "the cycle that hands movers their jobs is not here yet"
+    )]
+    movers: Arc<Movers>,
 }
 
 /// A name the store layout and the persistent store key are both built from.
@@ -123,6 +128,7 @@ impl Service {
         store: Store,
         core: CoreClient,
         buckets: Buckets,
+        movers: Arc<Movers>,
         pairs: Vec<DrClusterPairSpec>,
         volumes: Vec<DrVolume>,
     ) -> Self {
@@ -139,6 +145,7 @@ impl Service {
             store,
             core,
             buckets,
+            movers,
         }
     }
 
@@ -555,11 +562,12 @@ pub(crate) async fn new(
     timeout: std::time::Duration,
     core: CoreClient,
     buckets: Buckets,
+    movers: Arc<Movers>,
 ) -> Result<Service, StoreError> {
     let store = Store::new(store, timeout).await?;
     let pairs = store.list(StorableObjectType::DrClusterPairSpec).await?;
     tracing::info!(count = pairs.len(), "Loaded dr cluster pairs");
     let volumes = store.list(StorableObjectType::DrVolume).await?;
     tracing::info!(count = volumes.len(), "Loaded dr volumes");
-    Ok(Service::new(store, core, buckets, pairs, volumes))
+    Ok(Service::new(store, core, buckets, movers, pairs, volumes))
 }

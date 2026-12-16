@@ -1,6 +1,13 @@
-use crate::dr_mover::{job_id, DownloadRequest, Job, JobId, UploadRequest};
+use crate::{
+    context::Context,
+    dr_mover::{job_id, DownloadRequest, Job, JobId, Mover, UploadRequest},
+};
 use futures::stream::BoxStream;
-use stor_port::transport_api::{ReplyError, ResourceKind};
+use std::{net::SocketAddr, time::Duration};
+use stor_port::{
+    transport_api::{ReplyError, ResourceKind},
+    types::v0::transport::NodeId,
+};
 
 /// A job as it changes: the job as it is, then again on every change, until it ends.
 pub type JobWatch = BoxStream<'static, Result<Job, ReplyError>>;
@@ -70,5 +77,58 @@ fn dr(relationship: Option<&crate::dr_mover::Relationship>) -> Result<String, Re
             ResourceKind::DrVolume,
             "relationship",
         )),
+    }
+}
+
+/// A mover, as it registers: which node it is on, and where it serves its jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoverEndpoint {
+    /// The node the mover is on: the id its io-engine registers with.
+    pub node: NodeId,
+    /// The address and port agent-dr reaches the mover at.
+    pub endpoint: SocketAddr,
+}
+
+/// Where the movers are, as agent-dr keeps them.
+#[tonic::async_trait]
+pub trait MoverRegistryOperations: Send + Sync {
+    /// Register `mover`, or renew its registration, and answer how soon to renew it.
+    async fn register(
+        &self,
+        mover: &MoverEndpoint,
+        ctx: Option<Context>,
+    ) -> Result<Duration, ReplyError>;
+    /// Forget the mover on `node`.
+    async fn deregister(&self, node: &NodeId, ctx: Option<Context>) -> Result<(), ReplyError>;
+    /// The mover registered on `node`.
+    async fn get(&self, node: &NodeId, ctx: Option<Context>) -> Result<MoverEndpoint, ReplyError>;
+}
+
+impl From<&MoverEndpoint> for Mover {
+    fn from(src: &MoverEndpoint) -> Self {
+        Self {
+            node: src.node.to_string(),
+            endpoint: src.endpoint.to_string(),
+        }
+    }
+}
+
+impl TryFrom<Mover> for MoverEndpoint {
+    type Error = ReplyError;
+    fn try_from(src: Mover) -> Result<Self, Self::Error> {
+        let node = node(src.node)?;
+        let endpoint = src
+            .endpoint
+            .parse()
+            .map_err(|error| ReplyError::invalid_argument(ResourceKind::Node, "endpoint", error))?;
+        Ok(Self { node, endpoint })
+    }
+}
+
+/// The node a request names, which it must.
+pub(crate) fn node(src: String) -> Result<NodeId, ReplyError> {
+    match src.is_empty() {
+        true => Err(ReplyError::missing_argument(ResourceKind::Node, "node")),
+        false => Ok(src.into()),
     }
 }
