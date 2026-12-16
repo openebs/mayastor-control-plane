@@ -1329,12 +1329,19 @@ impl ClusterBuilder {
 
         if self.opts.show_info {
             for container in cluster.composer.list_cluster_containers().await? {
-                let networks = container.network_settings.unwrap().networks.unwrap();
-                let ip = networks
-                    .get(&self.opts.cluster_label.name())
-                    .unwrap()
-                    .ip_address
-                    .clone();
+                // One joined to another's namespace, as a dr mover is, has no endpoint of its
+                // own: it is shown with the namespace it shares.
+                let joined = container
+                    .host_config
+                    .as_ref()
+                    .and_then(|config| config.network_mode.clone())
+                    .filter(|mode| mode.starts_with("container:"));
+                let ip = container
+                    .network_settings
+                    .and_then(|settings| settings.networks)
+                    .and_then(|networks| networks.get(&self.opts.cluster_label.name()).cloned())
+                    .and_then(|endpoint| endpoint.ip_address)
+                    .or(joined);
                 tracing::debug!(
                     "{:?} [{}] {}",
                     container.names.clone().unwrap_or_default(),

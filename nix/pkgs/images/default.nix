@@ -72,6 +72,7 @@ let
     core = "Mayastor core agent - the control plane's central agent, reconciling nodes, pools, volumes and nexuses.";
     jsongrpc = "Mayastor JSON-gRPC agent - relays JSON-RPC calls to the data plane on behalf of the control plane.";
     dr = "Mayastor DR agent - replicates volumes to a peer cluster through an object store.";
+    dr-mover = "Mayastor DR mover - moves a volume's data between the io-engine beside it and a DR object store.";
     ha = {
       node = "Mayastor HA node agent - watches local NVMe-oF paths and reports broken ones to the cluster agent.";
       cluster = "Mayastor HA cluster agent - drives switchover of volume targets when a node reports a failed path.";
@@ -81,9 +82,9 @@ let
     node = "Mayastor CSI node plugin - stages, mounts and unmounts Mayastor volumes on the node.";
     api-rest = "Mayastor REST API server - serves the control plane's OpenAPI over HTTP and HTTPS.";
   };
-  build-agent-image = { buildType, name }:
+  build-agent-image = { buildType, name, user ? nonroot-user }:
     build-control-plane-image {
-      inherit buildType;
+      inherit buildType user;
       name = "agent-${name}";
       package = control-plane.${buildType}.agents.${name};
       description = descriptions.${name};
@@ -136,6 +137,13 @@ let
     dr = build-agent-image {
       inherit buildType;
       name = "dr";
+    };
+    dr-mover = build-agent-image {
+      inherit buildType;
+      name = "dr-mover";
+      # Connects to the unix socket the io-engine beside it creates, and the io-engine
+      # runs as root, so root is not incidental here.
+      user = null;
     };
     ha = rec {
       build-ha-agent-image = { buildType, name, user ? nonroot-user }:

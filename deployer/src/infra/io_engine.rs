@@ -1,5 +1,6 @@
 use crate::infra::{
-    async_trait, grpc_mtls::GrpcMtls, Builder, ComponentAction, Error, IoEngine, StartOptions,
+    async_trait, dr_mover, grpc_mtls::GrpcMtls, Builder, ComponentAction, Error, IoEngine,
+    StartOptions,
 };
 use composer::{Binary, ContainerSpec};
 use rpc::io_engine::{IoEngineApiVersion, RpcHandle};
@@ -13,6 +14,9 @@ impl ComponentAction for IoEngine {
         let mut cfg = cfg;
         let host_tmp = crate::host_tmp()?;
         let mtls = GrpcMtls::from_options(options)?;
+        if options.dr {
+            dr_mover::build(options)?;
+        }
         for i in 0..options.io_engines + options.idle_io_engines {
             let io_engine_socket =
                 format!("{}:10124", cfg.next_ip_for_name(&Self::name(i, options))?);
@@ -126,7 +130,19 @@ impl ComponentAction for IoEngine {
                 spec = spec.with_args(vec!["--events-url", nats_server_url]);
             }
 
-            cfg = cfg.add_container_spec(spec)
+            // As in the io-engine pod, a dr mover runs beside each io-engine and reaches it
+            // over a socket in a directory only the two share. The engine is not told the
+            // socket yet: it serves none until its snapshot rebuild stream is there.
+            let mover = options.dr && i < options.io_engines;
+            if mover {
+                let (host, dir) = dr_mover::socket_dir(&name)?;
+                spec = spec.with_bind(&host, dir);
+            }
+
+            cfg = cfg.add_container_spec(spec);
+            if mover {
+                cfg = dr_mover::configure(options, cfg, &name)?;
+            }
         }
         Ok(cfg)
     }
@@ -134,6 +150,12 @@ impl ComponentAction for IoEngine {
         let io_engines = (0..options.io_engines)
             .map(|i| async move { cfg.start(&Self::name(i, options)).await });
         futures::future::try_join_all(io_engines).await?;
+        if options.dr {
+            // Each after its io-engine, whose network namespace it joins.
+            let movers = (0..options.io_engines)
+                .map(|i| async move { cfg.start(&dr_mover::name(&Self::name(i, options))).await });
+            futures::future::try_join_all(movers).await?;
+        }
         Ok(())
     }
     async fn wait_on(
@@ -213,6 +235,9 @@ impl ComponentAction for IoEngine {
                     .await?;
             }
             super::CoreAgent::wait_node_online(cfg, options, &name).await?;
+            if options.dr {
+                dr_mover::wait_on(cfg, &name).await?;
+            }
         }
         Ok(())
     }
