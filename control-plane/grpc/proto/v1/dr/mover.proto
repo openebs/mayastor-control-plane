@@ -1,0 +1,155 @@
+syntax = "proto3";
+
+import "v1/misc/common.proto";
+
+package v1.dr_mover;
+
+// The mover beside each io-engine, which moves a volume's data between the engine and the
+// dr store. agent-dr never moves bytes: it hands the mover on the right node a job, fully
+// specified, and gets back what the job did.
+//
+// A job is one call that lasts as long as the job. The reply comes when the job is done,
+// and dropping the call cancels it, so there is nothing to poll and nothing to resume: a
+// job lost with an agent restart leaves a cycle that never commits, and the next cycle
+// asks again.
+//
+// Errors travel as a ReplyError in each reply, and its kind says what to do next:
+// - Unavailable: the engine or the store did not answer. Retry.
+// - InvalidArgument: the job is not one the mover can run. Retrying it does not help.
+// - Unimplemented: a kind of job not built yet.
+service DrMover {
+  // Copy what a snapshot holds into the store, and answer the chunks it named.
+  rpc Upload (UploadRequest) returns (UploadReply) {}
+  // Write chunks from the store into a replica.
+  rpc Download (DownloadRequest) returns (DownloadReply) {}
+}
+
+// The keys to sign requests to the store with.
+message StoreKeys {
+  // The access key id half of the credential.
+  string access_key_id = 1;
+  // The secret half. Never printed: the generated Debug is replaced with one that omits it.
+  string secret_access_key = 2;
+}
+
+// A store, resolved.
+//
+// The mover holds no credentials of its own - it is shared by every relationship on its
+// node - so everything it needs to reach a store travels in the job, and is used for that
+// job alone.
+message Store {
+  // Endpoint of the s3 api, scheme included.
+  string endpoint = 1;
+  // Region the request signature is scoped to.
+  string region = 2;
+  // Bucket every key lives in.
+  string bucket = 3;
+  // The keys to sign with: the cycle's identity, never the collector's. Absent means the
+  // mover's own environment.
+  optional StoreKeys keys = 4;
+  // The certificates of the CAs the store's certificate is signed by, PEM, for a store
+  // whose CA the system does not trust.
+  optional string ca = 5;
+}
+
+// Where in the store a relationship's objects live.
+message Relationship {
+  // Key prefix within the bucket, when it is shared with something else.
+  optional string prefix = 1;
+  // The relationship's id.
+  string dr = 2;
+}
+
+// The function whose digest names a chunk, fixed when a relationship is created.
+enum HashAlgorithm {
+  // 32-byte names.
+  Blake3 = 0;
+  // 64-byte names.
+  Blake2b512 = 1;
+}
+
+// A chunk of a volume, and the checksum naming it in the store.
+message Chunk {
+  // Byte offset of the chunk in the volume.
+  uint64 offset = 1;
+  // The digest of the chunk's plain contents, under the relationship's hash.
+  bytes checksum = 2;
+}
+
+// Copy a snapshot into the store.
+message UploadRequest {
+  // Names the engine's rebuild job, so the same job asked for again reuses it rather than
+  // starting a second beside it.
+  string job = 1;
+  // The store to copy into.
+  Store store = 2;
+  // Where the relationship lives in it.
+  Relationship relationship = 3;
+  // The replica snapshot to read, on this mover's node.
+  string snapshot = 4;
+  // Read everything the volume held at the snapshot, rather than only what the snapshot
+  // allocated itself - for a cycle with no earlier point to build on.
+  bool whole_chain = 5;
+  // Bytes in a chunk, fixed for the life of the relationship.
+  uint64 chunk_size = 6;
+  // The function naming the chunks.
+  HashAlgorithm hash = 7;
+}
+
+// What an upload did.
+message Uploaded {
+  // One entry per chunk the snapshot holds data in, in offset order.
+  repeated Chunk chunks = 1;
+  // Bytes read from the engine.
+  uint64 bytes_read = 2;
+  // Bytes put into the store.
+  uint64 bytes_uploaded = 3;
+  // Bytes the store already held, so never transferred.
+  uint64 bytes_deduplicated = 4;
+}
+
+// The reply to an upload.
+message UploadReply {
+  oneof reply {
+    // What the upload did.
+    Uploaded uploaded = 1;
+    // Why it did not.
+    common.ReplyError error = 2;
+  }
+}
+
+// Write chunks from the store into a replica.
+message DownloadRequest {
+  // Names the engine's rebuild job, as an upload's does.
+  string job = 1;
+  // The store to copy from.
+  Store store = 2;
+  // Where the relationship lives in it.
+  Relationship relationship = 3;
+  // The replica to write into, on this mover's node.
+  string replica = 4;
+  // Bytes in a chunk, fixed for the life of the relationship.
+  uint64 chunk_size = 5;
+  // The function naming the chunks, which each is verified against before it is written.
+  HashAlgorithm hash = 6;
+  // The chunks to fetch and write, each at its offset.
+  repeated Chunk chunks = 7;
+}
+
+// What a download did.
+message Downloaded {
+  // Bytes fetched from the store.
+  uint64 bytes_fetched = 1;
+  // Bytes written into the replica.
+  uint64 bytes_written = 2;
+}
+
+// The reply to a download.
+message DownloadReply {
+  oneof reply {
+    // What the download did.
+    Downloaded downloaded = 1;
+    // Why it did not.
+    common.ReplyError error = 2;
+  }
+}
