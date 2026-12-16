@@ -2,6 +2,7 @@ pub(crate) mod agents;
 #[path = "csi-driver/mod.rs"]
 pub(crate) mod csi_driver;
 pub mod dns;
+mod dr_mover;
 mod elastic;
 mod empty;
 mod etcd;
