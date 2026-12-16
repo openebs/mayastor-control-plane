@@ -379,3 +379,16 @@ impl apis::actix_server::DisasterRecovery for RestApi {
         Ok(models::DrResyncStatus::new_all(resync.ready))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pair_never_prints_its_secret() {
+        let credentials = models::DrS3Credentials::keys(models::DrS3Keys::new("AKID", "hunter2"));
+        let printed = format!("{credentials:?}");
+        assert!(printed.contains("AKID"), "{}", printed);
+        assert!(!printed.contains("hunter2"), "{}", printed);
+    }
+}
