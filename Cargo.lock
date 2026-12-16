@@ -1936,6 +1936,7 @@ dependencies = [
  "serde_json",
  "stor-port",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-build",
  "tower",
