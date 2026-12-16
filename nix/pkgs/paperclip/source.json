@@ -1,11 +1,11 @@
 {
   "owner": "paperclip-rs",
   "repo": "paperclip",
-  "rev": "v0.9.7",
+  "rev": "v0.9.8",
   "hash": {
-    "x86_64-unknown-linux-musl": "sha256:75eab13d5d118cea7f1f7dd0b4c8cc00bae2e3689baad02c82e219748a278fdd",
-    "aarch64-unknown-linux-musl": "sha256:b88befdf0e62dfaf23b520d4512fb00d6abf7e3076ab3cf46c41d5dfa243d278",
-    "x86_64-apple-darwin": "sha256:9281fb11746ba83f6a03604b3202a72bba2ee93ddbd7c59ecdd8675c03c26ef1",
-    "aarch64-apple-darwin": "sha256:fd994f7d41ff7600606dc5353fb41c7c8fe077245deda3ec95da6726dd1b14cd"
+    "x86_64-unknown-linux-musl": "sha256:2216d1d276b0e216fbdedf3e92fe5effba5549c82d54ef1362b5b04c03dd078d",
+    "aarch64-unknown-linux-musl": "sha256:d1e417010e17deb412faa4d4d726dbeedb421ee0474830837fee1297c42dbe1c",
+    "x86_64-apple-darwin": "sha256:4d9f0a61e2417f2443bfe127360d11b1a4412a4ffa1b1a84672827baf8ede416",
+    "aarch64-apple-darwin": "sha256:33bedefeed554b045b0006778917b5e3ce9f04365e0857be1162cbaf9c1ae187"
   }
 }
