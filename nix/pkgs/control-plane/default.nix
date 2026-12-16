@@ -41,6 +41,9 @@ let
       dr = agent_installer {
         name = "agent-dr";
       };
+      dr-mover = agent_installer {
+        name = "dr-mover";
+      };
       ha = {
         node = agent_installer {
           name = "agent-ha-node";
