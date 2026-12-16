@@ -9,7 +9,7 @@ use crate::{
     tracing::OpenTelClient,
 };
 use std::time::Duration;
-use stor_port::transport_api::{ReplyError, ResourceKind};
+use stor_port::transport_api::{ReplyError, ReplyErrorKind, ResourceKind};
 use tonic::transport::{Endpoint, Uri};
 
 /// How long connecting to a mover may take.
@@ -67,11 +67,40 @@ fn empty() -> ReplyError {
     ReplyError::invalid_response(ResourceKind::DrVolume)
 }
 
+/// A call that ended without a reply.
+///
+/// A job's own failures travel in its reply, so a call failing is the mover or the way to it
+/// failing: the mover is gone, restarting, or unreachable. tonic reports a connection lost
+/// mid-call as `Unknown`, which would read as the job having failed for good; it, and the
+/// other codes a call ends with when nothing answered it, fail the job as `Unavailable`, for
+/// the next cycle to ask again. The rest - a mover that does not serve the call, or a
+/// message too large for it - are kept as they are, since asking again changes nothing.
+fn unanswered(status: tonic::Status) -> ReplyError {
+    let mut error = ReplyError::from(status);
+    if matches!(
+        error.kind,
+        ReplyErrorKind::Internal
+            | ReplyErrorKind::Cancelled
+            | ReplyErrorKind::DeadlineExceeded
+            | ReplyErrorKind::Unavailable
+    ) {
+        error.kind = ReplyErrorKind::Unavailable;
+    }
+    error.resource = ResourceKind::DrVolume;
+    error
+}
+
 #[tonic::async_trait]
 impl MoverOperations for MoverClient {
     #[tracing::instrument(name = "MoverClient::upload", level = "debug", skip(self, req), fields(job = %req.job), err)]
     async fn upload(&self, req: UploadRequest) -> Result<Uploaded, ReplyError> {
-        let reply = self.client.clone().upload(req).await?.into_inner();
+        let reply = self
+            .client
+            .clone()
+            .upload(req)
+            .await
+            .map_err(unanswered)?
+            .into_inner();
         match reply.reply {
             Some(upload_reply::Reply::Uploaded(uploaded)) => Ok(uploaded),
             Some(upload_reply::Reply::Error(error)) => Err(error.into()),
@@ -81,7 +110,13 @@ impl MoverOperations for MoverClient {
 
     #[tracing::instrument(name = "MoverClient::download", level = "debug", skip(self, req), fields(job = %req.job), err)]
     async fn download(&self, req: DownloadRequest) -> Result<Downloaded, ReplyError> {
-        let reply = self.client.clone().download(req).await?.into_inner();
+        let reply = self
+            .client
+            .clone()
+            .download(req)
+            .await
+            .map_err(unanswered)?
+            .into_inner();
         match reply.reply {
             Some(download_reply::Reply::Downloaded(downloaded)) => Ok(downloaded),
             Some(download_reply::Reply::Error(error)) => Err(error.into()),

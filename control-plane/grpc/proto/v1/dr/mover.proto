@@ -17,6 +17,9 @@ package v1.dr_mover;
 // - Unavailable: the engine or the store did not answer. Retry.
 // - InvalidArgument: the job is not one the mover can run. Retrying it does not help.
 // - Unimplemented: a kind of job not built yet.
+//
+// A call that ends with no reply at all is the mover, or the way to it, failing rather than
+// the job, and the client reports it as Unavailable too.
 service DrMover {
   // Copy what a snapshot holds into the store, and answer the chunks it named.
   rpc Upload (UploadRequest) returns (UploadReply) {}

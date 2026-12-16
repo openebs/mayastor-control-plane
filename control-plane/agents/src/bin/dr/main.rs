@@ -1,4 +1,5 @@
 mod bucket;
+mod movers;
 mod service;
 mod store;
 
@@ -6,12 +7,14 @@ use agents::Service;
 use bucket::Buckets;
 use clap::Parser;
 use grpc::{client::CoreClient, operations::dr::server::DrServer};
+use movers::Movers;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tracing::info;
 use utils::{
     package_description,
     tracing_telemetry::{FmtLayer, FmtStyle, KeyValue},
-    version_info_string, DEFAULT_DR_AGENT_SERVER_ADDR, DEFAULT_GRPC_CLIENT_ADDR,
+    version_info_string, DEFAULT_DR_AGENT_SERVER_ADDR, DEFAULT_DR_MOVER_PORT,
+    DEFAULT_GRPC_CLIENT_ADDR,
 };
 
 #[derive(Debug, Parser)]
@@ -38,6 +41,11 @@ struct Cli {
     /// Auto-generate an ephemeral self-signed certificate for the dr-agent gRPC server.
     #[clap(long = "grpc-auto-tls", conflicts_with_all = ["grpc_tls_ca_file", "grpc_tls_cert_file", "grpc_tls_key_file"])]
     grpc_auto_tls: bool,
+
+    /// Port every node's mover serves on, at its node's io-engine address. Over the same TLS
+    /// as this agent's own gRPC: its CA, its certificate, or auto-TLS.
+    #[clap(long, default_value_t = DEFAULT_DR_MOVER_PORT)]
+    mover_port: u16,
 
     /// The persistent store endpoint (supports the http/https schema).
     #[clap(long, short, default_value = "http://localhost:2379")]
@@ -136,11 +144,13 @@ async fn main() -> anyhow::Result<()> {
         Some(tls) => CoreClient::new_with_tls(cli.core_grpc.clone(), None, tls).await?,
         None => CoreClient::new(cli.core_grpc.clone(), None).await,
     };
+    let movers = Movers::new(cli.mover_port, grpc_tls.clone(), cli.grpc_auto_tls);
     let dr = service::new(
         &cli.store,
         cli.store_timeout.into(),
         core,
         Buckets::new(cli.s3_credentials_dir.clone(), cli.s3_timeout.into()),
+        movers,
     )
     .await?;
     let service = Service::builder().with_service(DrServer::new(Arc::new(dr)).into_grpc_server());
