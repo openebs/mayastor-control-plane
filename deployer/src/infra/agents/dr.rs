@@ -48,6 +48,9 @@ impl ComponentAction for DrAgent {
         if !options.no_grpc_tls {
             binary = binary.with_arg("--grpc-auto-tls");
         }
+        // The cluster's gRPC is auto-TLS or plaintext, with no CA to authenticate the movers
+        // with, so its movers are trusted without.
+        binary = binary.with_arg("--insecure-movers");
 
         if let Some(dir) = &options.dr_s3_credentials_dir {
             binary = binary
