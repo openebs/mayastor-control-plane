@@ -259,7 +259,7 @@ impl Attach for NvmfAttach {
             .keep_alive_tmo(self.keep_alive_tmo)
             .build()?;
 
-        runtime::spawn_blocking(move || {
+        runtime::spawn_blocking(move || -> Result<(), DeviceError> {
             match ca.connect() {
                 // Should we remove this arm?
                 Err(NvmeError::ConnectInProgress) => Ok(()),
