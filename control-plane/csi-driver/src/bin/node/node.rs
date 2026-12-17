@@ -108,7 +108,22 @@ impl Node {
 }
 
 const ATTACH_TIMEOUT_INTERVAL: Duration = Duration::from_millis(100);
-const ATTACH_RETRIES: u32 = 100;
+const ATTACH_RETRIES: u32 = 300;
+
+// Limit concurrent nvme connects per node: a connect storm (all VAs staged at
+// once) can fail kernel-side connects and leave controllers stuck deleting.
+fn connect_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let n = std::env::var("NVME_CONNECT_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(4);
+        tracing::info!(concurrency = n, "NVMe connect concurrency limit");
+        tokio::sync::Semaphore::new(n)
+    })
+}
 // A type and static variable used to check and set node's rdma capability during startup.
 // This is used to decide if initiator can indeed connect over rdma.
 // First index bool tells if we need to fallback to tcp connect in case initiator node is
@@ -757,6 +772,14 @@ impl node_server::Node for Node {
             Some(devpath) => devpath,
             None => {
                 debug!("Attaching volume {}", &msg.volume_id);
+                let _permit = connect_semaphore().acquire().await.map_err(|error| {
+                    failure!(
+                        Code::Internal,
+                        "Failed to stage volume {}: connect limiter closed: {}",
+                        &msg.volume_id,
+                        error
+                    )
+                })?;
                 // device.attach is idempotent, so does not restart the attach
                 // process
                 if let Err(error) = device.attach().await {

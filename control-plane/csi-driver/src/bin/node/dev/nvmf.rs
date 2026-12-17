@@ -202,47 +202,74 @@ impl Attach for NvmfAttach {
             self.nqn.as_str(),
         ) {
             Ok(subsystem) => {
-                tracing::info!(?subsystem, "Subsystem already present, skipping connect");
-                Ok(())
-            }
-            Err(NvmeError::SubsystemNotFound { .. }) => {
-                // The default reconnect delay in linux kernel is set to 10s. Use the
-                // same default value unless the timeout is less or equal to 10.
-                let reconnect_delay = match (self.io_tmo, self.reconnect_delay) {
-                    (Some(io_timeout), None) => {
-                        if io_timeout <= 10 {
-                            Some(1)
-                        } else {
-                            Some(10)
+                let state = subsystem.state.as_str();
+                if !(state.starts_with("delet") || state == "dead") {
+                    tracing::info!(?subsystem, "Subsystem already present, skipping connect");
+                    return Ok(());
+                }
+                // A deleting/dead subsystem has no usable device. Skipping the
+                // connect here would loop forever on "device attach timeout",
+                // so wait for the kernel to finish removal, then reconnect.
+                tracing::warn!(?subsystem, "Subsystem present but unusable, waiting for removal");
+                let start = std::time::Instant::now();
+                loop {
+                    match Subsystem::get(
+                        self.host.as_str(),
+                        &self.port,
+                        self.transport,
+                        self.nqn.as_str(),
+                    ) {
+                        Err(NvmeError::SubsystemNotFound { .. }) => break,
+                        _ => {
+                            if start.elapsed() >= std::time::Duration::from_secs(30) {
+                                return Err(DeviceError::new(format!(
+                                    "nvme subsystem {} stuck in state {state}, cannot reconnect",
+                                    self.nqn
+                                )));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                         }
                     }
-                    _else => self.reconnect_delay,
-                };
-                let ca = ConnectArgsBuilder::default()
-                    .traddr(&self.host)
-                    .transport(self.transport)
-                    .trsvcid(self.port.to_string())
-                    .nqn(&self.nqn)
-                    .ctrl_loss_tmo(self.ctrl_loss_tmo)
-                    .reconnect_delay(reconnect_delay)
-                    .nr_io_queues(self.nr_io_queues)
-                    .hostnqn(self.hostnqn.clone())
-                    .keep_alive_tmo(self.keep_alive_tmo)
-                    .build()?;
-
-                runtime::spawn_blocking(move || {
-                    match ca.connect() {
-                        // Should we remove this arm?
-                        Err(NvmeError::ConnectInProgress) => Ok(()),
-                        Err(err) => Err(err.into()),
-                        Ok(_) => Ok(()),
-                    }
-                })
-                .await
-                .map_err(|error| DeviceError::from(error.to_string()))?
+                }
             }
-            Err(err) => Err(err.into()),
+            Err(NvmeError::SubsystemNotFound { .. }) => {}
+            Err(err) => return Err(err.into()),
         }
+        // The default reconnect delay in linux kernel is set to 10s. Use the
+        // same default value unless the timeout is less or equal to 10.
+        let reconnect_delay = match (self.io_tmo, self.reconnect_delay) {
+            (Some(io_timeout), None) => {
+                if io_timeout <= 10 {
+                    Some(1)
+                } else {
+                    Some(10)
+                }
+            }
+            _else => self.reconnect_delay,
+        };
+        let ca = ConnectArgsBuilder::default()
+            .traddr(&self.host)
+            .transport(self.transport)
+            .trsvcid(self.port.to_string())
+            .nqn(&self.nqn)
+            .ctrl_loss_tmo(self.ctrl_loss_tmo)
+            .reconnect_delay(reconnect_delay)
+            .nr_io_queues(self.nr_io_queues)
+            .hostnqn(self.hostnqn.clone())
+            .keep_alive_tmo(self.keep_alive_tmo)
+            .build()?;
+
+        runtime::spawn_blocking(move || {
+            match ca.connect() {
+                // Should we remove this arm?
+                Err(NvmeError::ConnectInProgress) => Ok(()),
+                Err(err) => Err(err.into()),
+                Ok(_) => Ok(()),
+            }
+        })
+        .await
+        .map_err(|error| DeviceError::from(error.to_string()))?;
+        Ok(())
     }
 
     async fn find(&self) -> Result<Option<DeviceName>, DeviceError> {
