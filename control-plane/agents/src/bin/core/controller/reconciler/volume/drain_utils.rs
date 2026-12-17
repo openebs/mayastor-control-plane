@@ -75,17 +75,21 @@ pub(crate) async fn check_move_participants(
             .specs()
             .pool(&drain_cfg.pool)
             .is_ok_and(|pool| pool.is_drain_cancelled());
-        if pool_cancelled && !drain_cfg.drain_cancelled() {
-            if drain_cfg.spare_not_placed() {
+        if pool_cancelled || drain_cfg.drain_cancelled() {
+            let has_replica_count = context.specs().volume_replicas(volume.uuid()).len()
+                <= volume.as_ref().num_replicas as usize;
+            if drain_cfg.spare_not_placed() || has_replica_count {
                 volume.info_span(|| {
                     info!(
                         pool.id = %drain_cfg.pool,
-                        "Drain cancelled, spare not placed, removing the replica move"
+                        "Drain cancelled, spare not placed or volume has its replica count, removing the replica move"
                     )
                 });
                 remove_replica_move(context, drain_cfg, volume, pool).await;
                 return;
             }
+        }
+        if pool_cancelled && !drain_cfg.drain_cancelled() {
             volume.info_span(|| {
                 info!(
                     pool.id = %drain_cfg.pool,
@@ -209,7 +213,9 @@ async fn evict_if_applicable(
     let moving_replica = drain_cfg.moving_replica();
     match context.registry().volume(&volume.as_ref().uuid).await {
         Ok(vol) if vol.state().status == VolumeStatus::Online => {
-            if !moving_replica_removable(context, volume.as_ref(), &vol.state(), true).await? {
+            let candidate =
+                drain_removal_candidate(context, volume.as_ref(), &vol.state(), true).await?;
+            if candidate.as_ref() != Some(moving_replica) {
                 return Ok(PollerState::Busy);
             }
             info!(
@@ -218,7 +224,7 @@ async fn evict_if_applicable(
                 pool.id = %drain_cfg.pool,
                 "Destroying moving replica without a spare as duration to schedule spare has elapsed"
             );
-            destroy_moving_replica(nexus, volume, context, moving_replica, pool).await
+            remove_drain_replica(nexus, volume, context, moving_replica, pool).await
         }
         _ => Ok(PollerState::Busy),
     }
@@ -247,29 +253,36 @@ async fn remove_replica(
     }
 }
 
-/// Moving replica is removed from the volume.
-async fn destroy_moving_replica(
+/// Removes a replica chosen by the drain removal scheduler from the volume, then updates the
+/// replica move accordingly:
+/// - the spare of a `Respare` move: the spare is forgotten so that a fresh one gets placed.
+/// - any other (moving replica, spare of a cancelled drain or an unhealthy replica of a cancelled
+///   drain): the replica move ends.
+async fn remove_drain_replica(
     nexus: Option<&mut OperationGuardArc<NexusSpec>>,
     volume: &mut OperationGuardArc<VolumeSpec>,
     context: &PollContext,
-    moving_replica: &ReplicaId,
+    replica: &ReplicaId,
     pool: &mut OperationGuardArc<PoolSpec>,
 ) -> PollResult {
-    let removed = remove_replica(nexus, volume, context, moving_replica).await;
-    if let Err(error) = &removed {
+    let Some(mut drain_cfg) = volume.as_ref().metadata.drain_config() else {
+        return Ok(PollerState::Idle);
+    };
+    if let Err(error) = remove_replica(nexus, volume, context, replica).await {
         volume.warn_span(|| {
             tracing::warn!(
-                "Failed to remove moving replica '{}': {}",
-                moving_replica,
-                error.full_string()
+                replica.uuid = %replica,
+                error = %error.full_string(),
+                "Failed to remove replica of the replica move"
             )
         });
         return Ok(PollerState::Busy);
+    }
+    if drain_cfg.is_spare(replica.clone()) && drain_cfg.unwind_spare == Some(UnwindSpare::Respare) {
+        drain_cfg.remove_spare();
+        update_replica_move(context, drain_cfg, volume, pool).await;
     } else {
-        let drain_cfg = volume.as_ref().metadata.drain_config();
-        if let Some(drain_cfg) = drain_cfg {
-            remove_replica_move(context, drain_cfg.clone(), volume, pool).await;
-        }
+        remove_replica_move(context, drain_cfg, volume, pool).await;
     }
     Ok(PollerState::Idle)
 }
@@ -351,7 +364,9 @@ async fn remove_replica_move(
 }
 
 /// Handles the drain related operations for a volume which already has its effective number of
-/// replicas: evicting the moving replica or destroying it once the spare is online.
+/// replicas: evicting the moving replica, destroying it once the spare is online, or unwinding
+/// the spare of a cancelled drain or of a spare whose pool is being drained.
+/// The replica to remove is chosen by the replica removal scheduler.
 pub(crate) async fn handle_drain_replica_move(
     volume: &mut OperationGuardArc<VolumeSpec>,
     nexus: Option<&mut OperationGuardArc<NexusSpec>>,
@@ -362,14 +377,26 @@ pub(crate) async fn handle_drain_replica_move(
     let moving_replica = config.moving_replica();
     let evict = config.unsafe_evict();
 
-    // Cheap check first, no point asking the scheduler while the spare is still rebuilding.
-    if !evict && !vol.spare_online() {
+    // Cheap check first, no point asking the scheduler while the spare is still rebuilding,
+    // unless the spare is being unwound.
+    if config.unwind_spare.is_none() && !evict && !vol.spare_online() {
         return Ok(PollerState::Idle);
     }
-    if !moving_replica_removable(context, volume.as_ref(), &vol.state(), evict).await? {
+    let Some(candidate) =
+        drain_removal_candidate(context, volume.as_ref(), &vol.state(), evict).await?
+    else {
         return Ok(PollerState::Idle);
-    }
-    if evict {
+    };
+    if let Some(unwind) = &config.unwind_spare {
+        info!(
+            volume.uuid = %volume.as_ref().uuid,
+            replica.uuid = %candidate,
+            moving.uuid = %moving_replica,
+            spare.uuid = ?config.spare(),
+            ?unwind,
+            "Removing replica to unwind the spare replica of the move"
+        );
+    } else if evict {
         info!(
             volume.uuid = %volume.as_ref().uuid,
             replica.uuid = %moving_replica,
@@ -386,24 +413,23 @@ pub(crate) async fn handle_drain_replica_move(
         );
     }
     if let Ok(Some(pool)) = context.specs().pool_guard(&config.pool).await.as_mut() {
-        return destroy_moving_replica(nexus, volume, context, moving_replica, pool).await;
+        return remove_drain_replica(nexus, volume, context, &candidate, pool).await;
     }
     Ok(PollerState::Idle)
 }
 
-/// Asks the replica removal scheduler whether the moving replica is the one it would remove from
-/// the volume right now.
-async fn moving_replica_removable(
+/// Asks the replica removal scheduler which replica of the drain's volume it would remove from
+/// the volume right now, if any.
+async fn drain_removal_candidate(
     context: &PollContext,
     volume: &VolumeSpec,
     state: &VolumeState,
     evict: bool,
-) -> Result<bool, SvcError> {
-    let spec = volume.clone();
-    match volume_replica_remove_candidate(&spec, state, context.registry(), evict).await {
-        Ok(_) => Ok(true),
+) -> Result<Option<ReplicaId>, SvcError> {
+    match volume_replica_remove_candidate(volume, state, context.registry(), evict).await {
+        Ok(candidate) => Ok(Some(candidate.spec().uuid.clone())),
         Err(SvcError::ReplicaRemovalNoCandidates { .. } | SvcError::RestrictedReplicaCount {}) => {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error),
     }
