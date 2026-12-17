@@ -9,8 +9,9 @@
 
 use deployer_cluster::{Cluster, ClusterBuilder};
 use std::{collections::HashMap, time::Duration};
-use stor_port::types::v0::openapi::models::{
-    self, PoolDrainPhase, PoolDrainPhaseReason, VolumePolicy, VolumeStatus,
+use stor_port::types::v0::{
+    openapi::models::{self, PoolDrainPhase, PoolDrainPhaseReason, VolumePolicy, VolumeStatus},
+    transport::{NodeId, NodeStatus},
 };
 use uuid::Uuid;
 
@@ -455,8 +456,10 @@ async fn drain_cancel_without_spare(cluster: &Cluster) {
         .expect("Scale down is allowed once the move is gone");
 }
 
-/// Cancelling a drain whose spare is already placed lets the in-flight move complete, after which
-/// the drain spec and state are removed.
+/// Cancelling a drain whose spare is already placed unwinds the move by removing the spare, after
+/// which the drain spec and state are removed. The spare may have finished rebuilding before the
+/// cancel is processed, in which case the move completes instead: either way the volume ends up
+/// with its 2 replicas and no spare marker.
 async fn drain_cancel_with_spare(cluster: &Cluster) {
     let volume = create_volume(cluster, 2, true).await;
 
@@ -473,16 +476,25 @@ async fn drain_cancel_with_spare(cluster: &Cluster) {
     .await;
     cancel_drain(cluster, &source).await;
 
-    // The in-flight move completes, after which the drain spec and state are removed.
+    // The spare is removed (or the move completed), after which the drain spec and state are
+    // removed.
     wait_drain_finalised(cluster, &source).await;
     assert!(
         drain_state(cluster, &source).await.is_none(),
         "The drain state must be removed once the cancelled drain is finalised"
     );
+    wait_volume_replica_count(cluster, &volume, 2, DRAIN_TIMEOUT).await;
+    let replicas = volume_replica_specs(cluster, &volume).await;
+    assert!(
+        replicas.iter().all(|r| r.spare.is_none()),
+        "No replica may be left marked as spare: {replicas:?}"
+    );
 }
 
 /// A single replica volume on 3 nodes: draining the pool hosting the placed spare while the move
-/// of the source pool is in flight. Both pools eventually get drained.
+/// of the source pool is in flight. If the spare is not online yet it is removed and a fresh one is
+/// placed elsewhere, otherwise the move completes and the spare's pool drains it like any other
+/// replica. Both pools eventually get drained.
 async fn drain_respares_single_replica_volume(cluster: &Cluster) {
     // Published, so the spare has to be rebuilt through the nexus, which keeps the window in
     // which the spare exists open long enough to drain its pool.
@@ -745,10 +757,16 @@ async fn reset_cluster(cluster: &Cluster) {
             .unwrap()
             .entries;
         for snapshot in snapshots {
-            api.snapshots_api()
-                .del_snapshot(&snapshot.definition.spec.uuid)
-                .await
-                .expect("Should delete the snapshot");
+            let snapshot = snapshot.definition.spec.uuid;
+            // A snapshot whose replica snapshots were on a replica removed while its node was
+            // down may still be pending deletion, so retry.
+            wait_for("the snapshot to be deleted", DRAIN_TIMEOUT, || async {
+                match api.snapshots_api().del_snapshot(&snapshot).await {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(format!("{error:?}")),
+                }
+            })
+            .await;
         }
         api.volumes_api()
             .del_volume(&id)
@@ -871,54 +889,118 @@ async fn drain_with_unrelated_faulted(
     (volume_id, originals, source, victim)
 }
 
-/// Cancelling a drain while the spare is online and an unrelated replica is Faulted: the move
-/// can't complete while that replica is unhealthy. Once its node is back and it rebuilds, the move
-/// completes and the drain spec and state are removed.
+/// Cancelling a drain while the spare is online and an unrelated replica is Faulted: rather than
+/// removing the healthy spare, the faulted replica is removed and the spare is kept as a regular
+/// replica, which ends the move. This happens while the faulted replica's node is still down.
 async fn drain_cancel_with_unrelated_faulted(cluster: &Cluster) {
-    let (_volume, _originals, source, victim) =
-        drain_with_unrelated_faulted(cluster, 2, false).await;
-
-    cancel_drain(cluster, &source).await;
-
-    cluster.composer().start(&victim.node).await.unwrap();
-    wait_drain_finalised(cluster, &source).await;
-    assert!(
-        drain_state(cluster, &source).await.is_none(),
-        "The drain state must be removed once the cancelled drain is finalised"
-    );
+    cancel_with_unrelated_faulted(cluster, false).await;
 }
 
-/// Same as above but with a snapshot: the faulted replica holds snapshot data, so it is not
-/// removed and the move stays in place. Once the replica's node is back and it rebuilds, the move
-/// completes and the drain spec and state are removed.
+/// Same as above but with a snapshot: snapshots are not considered, the faulted replica is still
+/// removed in favour of the online spare.
 async fn drain_cancel_with_unrelated_faulted_and_snapshot(cluster: &Cluster) {
-    let (volume, _originals, source, victim) = drain_with_unrelated_faulted(cluster, 2, true).await;
+    cancel_with_unrelated_faulted(cluster, true).await;
+}
+
+/// See [`drain_cancel_with_unrelated_faulted`].
+async fn cancel_with_unrelated_faulted(cluster: &Cluster, snapshot: bool) {
+    let (volume, _originals, source, victim) =
+        drain_with_unrelated_faulted(cluster, 2, snapshot).await;
 
     cancel_drain(cluster, &source).await;
 
-    // Hold for a few reconcile periods, checking on every poll that nothing was removed.
-    let polls = (HOLD_RECONCILES * RECONCILE_PERIOD_MS / POLL.as_millis() as u64).max(1);
-    for _ in 0..polls {
-        let replicas = volume_replica_specs(cluster, &volume).await;
-        assert!(
-            replicas.iter().any(|r| r.uuid == victim.uuid),
-            "A replica of a volume with snapshots must not be removed: {replicas:?}"
-        );
-        assert!(
-            has_drain_spec(cluster, &source).await,
-            "The move must stay while an unrelated replica is unhealthy"
-        );
-        tokio::time::sleep(POLL).await;
-    }
-
-    // The unrelated replica's node comes back: the child rebuilds (partially) and the move
-    // can now complete.
-    cluster.composer().start(&victim.node).await.unwrap();
     wait_drain_finalised(cluster, &source).await;
     assert!(
         drain_state(cluster, &source).await.is_none(),
         "The drain state must be removed once the cancelled drain is finalised"
     );
+    assert_cancel_unwound(cluster, &volume, &victim.uuid, Some(&source)).await;
+
+    // Bring the node back, its orphaned replica gets garbage collected.
+    restart_node(cluster, &victim.node).await;
+}
+
+/// Cancelling a drain while the spare is placed and the moving replica itself is Faulted: the
+/// faulted moving replica is removed once the spare is online, rather than the spare, and the
+/// spare is kept as a regular replica.
+async fn drain_cancel_with_moving_faulted(cluster: &Cluster) {
+    let volume = create_volume(cluster, 2, true).await;
+    let originals = volume_replicas(cluster, &volume).await;
+    // The moving replica's node is stopped, so it must not be the nexus node.
+    let nexus_node = cluster.node(0).to_string();
+    let moving = originals
+        .iter()
+        .find(|r| r.node != nexus_node)
+        .expect("A replica which is not on the nexus node")
+        .clone();
+    start_drain(cluster, &moving.pool, models::PoolDrainReq::default()).await;
+
+    wait_for("the spare to be placed", DRAIN_TIMEOUT, || async {
+        let placed = volume_replicas(cluster, &volume).await;
+        (placed.len() > 2)
+            .then_some(())
+            .ok_or(format!("{placed:?}"))
+    })
+    .await;
+
+    cluster.composer().stop(&moving.node).await.unwrap();
+    // The move may complete before the child faults, removing the child instead.
+    wait_child_not_online(cluster, &volume, &moving.uuid).await;
+    cancel_drain(cluster, &moving.pool).await;
+
+    // Whether the cancel removed the faulted moving replica or the move completed before the
+    // cancel was processed, the end result is the same.
+    wait_drain_finalised(cluster, &moving.pool).await;
+    assert_cancel_unwound(cluster, &volume, &moving.uuid, None).await;
+
+    // Bring the node back, its orphaned replica gets garbage collected.
+    restart_node(cluster, &moving.node).await;
+}
+
+/// Starts the stopped io-engine node and waits for it and its pools to be Online.
+async fn restart_node(cluster: &Cluster, node: &str) {
+    cluster.composer().start(node).await.unwrap();
+    let node = NodeId::from(node);
+    cluster
+        .wait_node_status(&node, NodeStatus::Online)
+        .await
+        .expect("The node should be Online");
+    cluster
+        .wait_pools_online(&node)
+        .await
+        .expect("The node's pools should be Online");
+}
+
+/// Asserts a cancelled drain was unwound by removing the `removed` replica: the volume is back to
+/// its 2 replicas, none of them marked as spare, and the replica on `kept_pool` (if any) remains.
+async fn assert_cancel_unwound(
+    cluster: &Cluster,
+    volume: &Uuid,
+    removed: &Uuid,
+    kept_pool: Option<&str>,
+) {
+    let replicas = wait_for("the volume to have 2 replicas", DRAIN_TIMEOUT, || async {
+        let replicas = volume_replica_specs(cluster, volume).await;
+        match replicas.len() {
+            2 => Ok(replicas),
+            _ => Err(format!("{replicas:?}")),
+        }
+    })
+    .await;
+    assert!(
+        replicas.iter().all(|r| r.uuid != *removed),
+        "The faulted replica must be removed: {replicas:?}"
+    );
+    assert!(
+        replicas.iter().all(|r| r.spare.is_none()),
+        "The spare must be kept as a regular replica: {replicas:?}"
+    );
+    if let Some(pool) = kept_pool {
+        assert!(
+            replicas.iter().any(|r| r.pool == pool),
+            "The moving replica must be kept: {replicas:?}"
+        );
+    }
 }
 
 /// Wait until the nexus child backed by `replica` is not Online, or is removed from the nexus.
@@ -1169,6 +1251,7 @@ async fn drain_three_nodes_node_down() {
         &cluster,
         drain_cancel_with_unrelated_faulted,
         drain_cancel_with_unrelated_faulted_and_snapshot,
+        drain_cancel_with_moving_faulted,
     );
 }
 

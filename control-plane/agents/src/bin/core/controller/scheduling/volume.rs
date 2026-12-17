@@ -27,7 +27,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Deref,
 };
-use stor_port::types::v0::store::{pool::DrainConfig, volume::AffinityGroupSpec};
+use stor_port::types::v0::store::{
+    pool::{DrainConfig, UnwindSpare},
+    volume::AffinityGroupSpec,
+};
 
 /// Move replica to another pool.
 #[derive(Default, Clone)]
@@ -548,25 +551,34 @@ impl ReplicaRemovalCandidates {
         }
     }
 
-    /// Returns the moving replica of the drain if it is the one which should be removed now.
-    /// Returns `None` if the remaining healthy replicas (excluding the moving one) are fewer than
-    /// required: the desired count, or the desired count minus one when `evict_for_drain` is set.
-    /// This implicitly lets any unrelated unhealthy replica take precedence for removal.
-    /// Otherwise the moving replica is returned if either:
-    /// 1. `evict_for_drain` is set, the drain was requested without waiting for a spare.
-    /// 2. The spare replica is healthy, meaning the move has completed.
+    /// Returns the replica of a drain's volume which should be removed now, if any.
+    /// While the drain's spare is being unwound, see [`Self::unwind_removal_candidate`],
+    /// otherwise see [`Self::moving_removal_candidate`].
+    /// Like [`Self::next_down`]: `None` means there are no candidates (yet), `Some(None)` means
+    /// that removing the candidate is restricted by the volume's replica count.
     pub(crate) fn next_drain_removal_candidate(
         self,
         drain_config: DrainConfig,
         evict_for_drain: bool,
-    ) -> Option<ReplicaItem> {
+    ) -> Option<Option<ReplicaItem>> {
+        match &drain_config.unwind_spare {
+            Some(unwind) => self.unwind_removal_candidate(&drain_config, unwind),
+            None => self.moving_removal_candidate(&drain_config, evict_for_drain),
+        }
+    }
+
+    /// Returns the moving replica of the drain if it is the one which should be removed now.
+    /// Returns `Some(None)` if the remaining healthy replicas (excluding the moving one) are fewer
+    /// than required: the desired count, or the desired count minus one when `evict_for_drain` is
+    /// set. Returns `None` if the moving replica is not a candidate or it is not yet time to
+    /// remove it.
+    fn moving_removal_candidate(
+        &self,
+        drain_config: &DrainConfig,
+        evict_for_drain: bool,
+    ) -> Option<Option<ReplicaItem>> {
         let moving = drain_config.moving_replica();
-        let moving_replica_item = self
-            .unhealthy
-            .iter()
-            .chain(&self.healthy)
-            .find(|r| r.spec().uuid == *moving)
-            .cloned()?;
+        let moving_replica_item = self.find(moving)?;
         let num_replicas = self.context.spec.num_replicas as usize;
         // Removing the moving replica must not reduce the healthy count below the desired count,
         // unless the drain was requested to evict without waiting for a spare.
@@ -575,16 +587,62 @@ impl ReplicaRemovalCandidates {
             false => num_replicas,
         };
         if self.unrelated_healthy_count(moving) < required_healthy {
-            return None;
+            return Some(None);
         }
-        if evict_for_drain {
-            return Some(moving_replica_item);
+        (evict_for_drain || self.spare_online(drain_config)).then_some(Some(moving_replica_item))
+    }
+
+    /// Returns the replica to remove while the drain's spare is being unwound.
+    /// Returns `None` if the spare is not a replica of the volume or nothing may be removed yet.
+    fn unwind_removal_candidate(
+        &self,
+        drain_config: &DrainConfig,
+        unwind: &UnwindSpare,
+    ) -> Option<Option<ReplicaItem>> {
+        let spare = self.find(drain_config.spare()?)?;
+        let spare_online = self.spare_online(drain_config);
+        match unwind {
+            UnwindSpare::Cancelled => {
+                // We try to find any replica which is not a spare and unhealthy. If we can't
+                // find any, then we remove spare irrespective of its state. If we can find and spare
+                // is online then remove the unhealthy child.
+                let unhealthy_non_spare = self
+                    .unhealthy
+                    .iter()
+                    .find(|r| !drain_config.is_spare(r.spec().uuid.clone()));
+                match unhealthy_non_spare {
+                    None => Some(Some(spare)),
+                    // The spare is not online yet, so there is nothing to remove for now.
+                    Some(_) if !spare_online => None,
+                    // This essentially replaces the single unhealthy child with spare. When there are
+                    // more than one unhealthy child we should not remove among these as we don't know
+                    // which may return first. So it's fine to wait until one of them recovers or gets
+                    // fully rebuilt and gets online.
+                    Some(unhealthy) if self.unhealthy.len() == 1 => Some(Some(unhealthy.clone())),
+                    Some(_) => Some(None),
+                }
+            }
+            UnwindSpare::Respare if spare_online => {
+                self.moving_removal_candidate(drain_config, false)
+            }
+            UnwindSpare::Respare => Some(Some(spare)),
         }
-        let spare_replica = drain_config.spare();
+    }
+
+    /// Returns true if the spare replica of the drain is healthy.
+    fn spare_online(&self, drain_config: &DrainConfig) -> bool {
         self.healthy
             .iter()
-            .any(|r| Some(&r.spec().uuid) == spare_replica)
-            .then_some(moving_replica_item)
+            .any(|r| drain_config.is_spare(r.spec().uuid.clone()))
+    }
+
+    /// Returns the candidate for the given replica.
+    fn find(&self, replica: &ReplicaId) -> Option<ReplicaItem> {
+        self.unhealthy
+            .iter()
+            .chain(&self.healthy)
+            .find(|r| r.spec().uuid == *replica)
+            .cloned()
     }
 
     /// Number of healthy replicas which are not the moving replica of a drain.
