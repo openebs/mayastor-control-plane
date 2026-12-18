@@ -14,13 +14,10 @@ use crate::{
     runtime,
     shutdown_event::Shutdown,
 };
-use csi_driver::{
-    limiter::VolumeOpGuard,
-    node::internal::{
-        node_plugin_server::{NodePlugin, NodePluginServer},
-        FindVolumeReply, FindVolumeRequest, ForceUnstageVolumeReply, ForceUnstageVolumeRequest,
-        FreezeFsReply, FreezeFsRequest, UnfreezeFsReply, UnfreezeFsRequest, VolumeType,
-    },
+use csi_driver::node::internal::{
+    node_plugin_server::{NodePlugin, NodePluginServer},
+    FindVolumeReply, FindVolumeRequest, ForceUnstageVolumeReply, ForceUnstageVolumeRequest,
+    FreezeFsReply, FreezeFsRequest, UnfreezeFsReply, UnfreezeFsRequest, VolumeType,
 };
 use nodeplugin_svc::TypeOfMount;
 use nvmeadm::{error::NvmeError, nvmf_subsystem::Subsystem};
@@ -78,7 +75,10 @@ impl NodePlugin for NodePluginSvc {
     ) -> Result<Response<ForceUnstageVolumeReply>, Status> {
         let volume_id = request.into_inner().volume_id;
 
-        let _guard = VolumeOpGuard::new_str(&volume_id)?;
+        let uuid = Uuid::parse_str(&volume_id).map_err(|error| {
+            Status::invalid_argument(format!("Invalid volume UUID: {volume_id}, {error}"))
+        })?;
+        let _guard = crate::fsfreeze::reserve_unfrozen(uuid)?;
 
         debug!("Starting cleanup for volume: {volume_id}");
 
@@ -102,10 +102,6 @@ impl NodePlugin for NodePluginSvc {
                 )))
             }
             Err(NvmeError::NqnNotFound { .. }) => {
-                let uuid = Uuid::parse_str(&volume_id).map_err(|error| {
-                    Status::invalid_argument(format!("Invalid volume UUID: {volume_id}, {error}"))
-                })?;
-
                 if let Ok(Some(device)) = Device::lookup(&uuid).await {
                     let mountpaths = findmnt::get_mountpaths(&device.devname()).await?;
                     debug!(

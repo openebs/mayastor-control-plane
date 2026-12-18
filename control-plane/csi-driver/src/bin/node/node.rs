@@ -547,7 +547,8 @@ impl node_server::Node for Node {
             })?
             .required_bytes;
 
-        let _guard = VolumeOpGuard::new(vol_uuid)?;
+        // A filesystem resize can wait for thaw while holding the volume reservation.
+        let _guard = crate::fsfreeze::reserve_unfrozen(vol_uuid)?;
 
         let dev_path = Device::lookup(&vol_uuid)
             .await
@@ -708,7 +709,7 @@ impl node_server::Node for Node {
                 error
             )
         })?;
-        let _guard = VolumeOpGuard::new(uuid)?;
+        let _guard = crate::fsfreeze::reserve_unfrozen(uuid)?;
 
         // We cannot fully rely on the URI stored in the `publish_context` because it may change
         // if the target gets moved to another node.
@@ -870,7 +871,7 @@ impl node_server::Node for Node {
                 &msg.volume_id
             )
         })?;
-        let _guard = VolumeOpGuard::new(uuid)?;
+        let _guard = crate::fsfreeze::reserve_unfrozen(uuid)?;
 
         // All checks complete, stage unmount if required.
 
