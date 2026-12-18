@@ -547,7 +547,8 @@ impl node_server::Node for Node {
             })?
             .required_bytes;
 
-        let _guard = VolumeOpGuard::new(vol_uuid)?;
+        // A filesystem resize can wait for thaw while holding the volume reservation.
+        let _guard = crate::fsfreeze::reserve_unfrozen(vol_uuid)?;
 
         let dev_path = Device::lookup(&vol_uuid)
             .await
@@ -708,7 +709,7 @@ impl node_server::Node for Node {
                 error
             )
         })?;
-        let _guard = VolumeOpGuard::new(uuid)?;
+        let guard = crate::fsfreeze::reserve_unfrozen(uuid)?;
 
         // We cannot fully rely on the URI stored in the `publish_context` because it may change
         // if the target gets moved to another node.
@@ -718,6 +719,69 @@ impl node_server::Node for Node {
         // In order to fix this issue we need to fetch the volume uri from the control-plane.
         let uri = self.volume_uri(&uuid, &msg.publish_context).await?;
 
+        let stage = Self::stage_volume(
+            uuid,
+            uri,
+            access_type.clone(),
+            msg,
+            self.filesystems.clone(),
+        );
+        crate::fsfreeze::run_unfrozen(guard, stage).await?;
+
+        req.info_ok();
+        Ok(Response::new(NodeStageVolumeResponse {}))
+    }
+
+    #[instrument(err, fields(volume.uuid = request.get_ref().volume_id), skip(self))]
+    async fn node_unstage_volume(
+        &self,
+        request: Request<NodeUnstageVolumeRequest>,
+    ) -> Result<Response<NodeUnstageVolumeResponse>, Status> {
+        let msg = request.into_inner();
+
+        let req = csi_driver::trace::CsiRequest::new_info("Node Unstage Volume");
+
+        if msg.volume_id.is_empty() {
+            return Err(failure!(
+                Code::InvalidArgument,
+                "Failed to unstage volume: missing volume id"
+            ));
+        }
+
+        if msg.staging_target_path.is_empty() {
+            return Err(failure!(
+                Code::InvalidArgument,
+                "Failed to unstage volume {}: missing staging path",
+                &msg.volume_id
+            ));
+        }
+
+        debug!("Unstaging volume {}", &msg.volume_id);
+
+        let uuid = Uuid::parse_str(&msg.volume_id).map_err(|error| {
+            failure!(
+                Code::Internal,
+                "Failed to unstage volume {}: not a valid UUID: {error}",
+                &msg.volume_id
+            )
+        })?;
+        let guard = crate::fsfreeze::reserve_unfrozen(uuid)?;
+
+        crate::fsfreeze::run_unfrozen(guard, Self::unstage_volume(uuid, msg)).await?;
+
+        req.info_ok();
+        Ok(Response::new(NodeUnstageVolumeResponse {}))
+    }
+}
+
+impl Node {
+    async fn stage_volume(
+        uuid: Uuid,
+        uri: String,
+        access_type: AccessType,
+        msg: NodeStageVolumeRequest,
+        filesystems: Vec<FileSystem>,
+    ) -> Result<(), Status> {
         // Note checking existence of staging_target_path, is delegated to
         // code handling those volume types where it is relevant.
 
@@ -809,8 +873,8 @@ impl node_server::Node for Node {
                 if let Err(fsmount_error) = stage_fs_volume(
                     &msg,
                     &device_path,
-                    mnt,
-                    &self.filesystems,
+                    &mnt,
+                    &filesystems,
                     format_options,
                     override_global_format_opts,
                 )
@@ -833,45 +897,10 @@ impl node_server::Node for Node {
             }
         }
 
-        req.info_ok();
-        Ok(Response::new(NodeStageVolumeResponse {}))
+        Ok(())
     }
 
-    #[instrument(err, fields(volume.uuid = request.get_ref().volume_id), skip(self))]
-    async fn node_unstage_volume(
-        &self,
-        request: Request<NodeUnstageVolumeRequest>,
-    ) -> Result<Response<NodeUnstageVolumeResponse>, Status> {
-        let msg = request.into_inner();
-
-        let req = csi_driver::trace::CsiRequest::new_info("Node Unstage Volume");
-
-        if msg.volume_id.is_empty() {
-            return Err(failure!(
-                Code::InvalidArgument,
-                "Failed to unstage volume: missing volume id"
-            ));
-        }
-
-        if msg.staging_target_path.is_empty() {
-            return Err(failure!(
-                Code::InvalidArgument,
-                "Failed to unstage volume {}: missing staging path",
-                &msg.volume_id
-            ));
-        }
-
-        debug!("Unstaging volume {}", &msg.volume_id);
-
-        let uuid = Uuid::parse_str(&msg.volume_id).map_err(|error| {
-            failure!(
-                Code::Internal,
-                "Failed to unstage volume {}: not a valid UUID: {error}",
-                &msg.volume_id
-            )
-        })?;
-        let _guard = VolumeOpGuard::new(uuid)?;
-
+    async fn unstage_volume(uuid: Uuid, msg: NodeUnstageVolumeRequest) -> Result<(), Status> {
         // All checks complete, stage unmount if required.
 
         // unstage_fs_volume checks for mounted filesystems
@@ -895,7 +924,6 @@ impl node_server::Node for Node {
         )
         .await?;
 
-        req.info_ok();
-        Ok(Response::new(NodeUnstageVolumeResponse {}))
+        Ok(())
     }
 }
