@@ -4,13 +4,14 @@ use csi_driver::limiter::VolumeOpGuard;
 use nix::errno::Errno;
 use std::{
     fs::{self, File},
+    future::Future,
     io,
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
 use tonic::Status;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, warn, Instrument};
 use uuid::Uuid;
 
 pub(crate) mod bin;
@@ -120,6 +121,23 @@ pub(crate) fn reserve_unfrozen(uuid: Uuid) -> Result<(VolumeOpGuard, FreezeGuard
     Ok((volume, guard))
 }
 
+/// A cancelled RPC cannot stop a queued blocking unmount or disconnect.
+/// Keep both reservations in the task that waits for the operation to finish.
+pub(crate) async fn run_unfrozen(
+    guard: (VolumeOpGuard, FreezeGuard),
+    operation: impl Future<Output = Result<(), Status>> + Send + 'static,
+) -> Result<(), Status> {
+    tokio::spawn(
+        async move {
+            let _guard = guard;
+            operation.await
+        }
+        .in_current_span(),
+    )
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?
+}
+
 /// Creates a child process that calls up the csi-node binary to execute FIFREEZE and FITHAW using
 /// the volume id.
 pub async fn fsfreeze(volume_id: &str, freeze_op: FsFreezeOpt) -> Result<(), Status> {
@@ -182,6 +200,7 @@ fn exitcode_to_status(output: std::process::Output) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
 
     #[test]
     fn cleanup_removes_only_previous_boot_directories() {
@@ -204,5 +223,32 @@ mod tests {
         assert!(root.join("unrelated").is_dir());
         assert!(link.is_symlink());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_keeps_both_locks_until_the_worker_finishes() {
+        crate::config::config().csi_socket = std::env::temp_dir().join("csi.sock");
+        let uuid = Uuid::new_v4();
+        let (started, running) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        let rpc = tokio::spawn(run_unfrozen(reserve_unfrozen(uuid).unwrap(), async move {
+            started.send(()).unwrap();
+            wait.await.unwrap();
+            done.send(()).unwrap();
+            Ok(())
+        }));
+        running.await.unwrap();
+        rpc.abort();
+        assert!(rpc.await.unwrap_err().is_cancelled());
+
+        assert!(VolumeOpGuard::new(uuid).is_err());
+        assert_eq!(
+            FreezeGuard::try_lock(uuid).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        release.send(()).unwrap();
+        finished.await.unwrap();
+        reserve_unfrozen(uuid).unwrap();
     }
 }
