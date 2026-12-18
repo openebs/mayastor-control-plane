@@ -285,6 +285,13 @@ pub(super) async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
     );
 
+    // Parse the CSI socket file name from the command line arguments.
+    let csi_socket = matches
+        .get_one::<String>("csi-socket")
+        .map(|s| s.as_str())
+        .unwrap_or("/var/tmp/csi.sock");
+    crate::config::config().csi_socket = csi_socket.into();
+
     // Handle fs-freeze and fs-unfreeze commands.
     if let Some(cmd) = matches.subcommand() {
         utils::tracing_telemetry::TracingTelemetry::builder()
@@ -425,11 +432,6 @@ pub(super) async fn main() -> anyhow::Result<()> {
         ),
     );
 
-    // Parse the CSI socket file name from the command line arguments.
-    let csi_socket = matches
-        .get_one::<String>("csi-socket")
-        .map(|s| s.as_str())
-        .unwrap_or("/var/tmp/csi.sock");
     // Remove stale CSI socket from previous instance if there is any.
     match fs::remove_file(csi_socket) {
         Ok(_) => info!("Removed stale CSI socket {csi_socket}"),
