@@ -16,6 +16,7 @@ pub(crate) struct DeviceError {
 pub(crate) enum DeviceErrorSource {
     None,
     NvmeError(NvmeError),
+    NvmeDisconnect,
     StdIoError(std::io::Error),
     StdIntParseError(std::num::ParseIntError),
     UuidError(uuid::Error),

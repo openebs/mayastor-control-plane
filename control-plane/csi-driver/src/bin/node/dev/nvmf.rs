@@ -5,6 +5,9 @@ use nvmeadm::{
 use std::{
     collections::HashMap,
     convert::{From, TryFrom},
+    fs,
+    io::{self, Write},
+    os::fd::AsRawFd,
     path::Path,
     str::FromStr,
 };
@@ -319,14 +322,121 @@ pub(super) struct NvmfDetach {
 
 const SYSFS: &str = "/sys";
 
+fn volume_nqn(uuid: &Uuid) -> String {
+    let prefix = utils::nvme_target_nqn_prefix();
+    if std::env::var("MOAC").is_ok() {
+        format!("{prefix}:nexus-{uuid}")
+    } else {
+        format!("{prefix}:{uuid}")
+    }
+}
+
+// A controller can outlive its namespace, so Device::lookup alone cannot
+// establish that an unstage retry is complete.
+pub(crate) fn check_detached(uuid: &Uuid) -> Result<(), DeviceError> {
+    let nqn = volume_nqn(uuid);
+    let controllers = match fs::read_dir("/sys/class/nvme") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    for entry in controllers {
+        let path = entry?.path();
+        let found = match fs::read_to_string(path.join("subsysnqn")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if found.trim() == nqn && fs::read_to_string(path.join("transport"))?.trim() == "tcp" {
+            return Err(DeviceError::new(format!(
+                "NVMe/TCP controller {} for {nqn} still present",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+// Linux nvme_passthru_cmd (NVME_IOCTL_ADMIN_CMD).
+#[repr(C)]
+#[derive(Default)]
+struct AdminCmd {
+    opcode: u8,
+    flags: u8,
+    reserved: u16,
+    nsid: u32,
+    cdw2: u32,
+    cdw3: u32,
+    metadata: u64,
+    addr: u64,
+    metadata_len: u32,
+    data_len: u32,
+    cdw10: u32,
+    cdw11_15: [u32; 5],
+    timeout_ms: u32,
+    result: u32,
+}
+nix::ioctl_readwrite!(admin_command, b'N', 0x41, AdminCmd);
+
+// A pending Keep Alive can time out during synchronous controller removal.
+// Check for a round trip on the same admin queue while recovery is still possible.
+fn probe_admin(name: &str) -> Result<(), DeviceError> {
+    let file = fs::File::open(format!("/dev/{name}"))?;
+    let mut cmd = AdminCmd {
+        opcode: 0x0a,       // Get Features
+        cdw10: 7,           // current Number of Queues
+        timeout_ms: 60_000, // only this ioctl, independent of KATO
+        ..Default::default()
+    };
+    // SAFETY: the controller fd stays open and this command uses no data pointers.
+    let status = unsafe { admin_command(file.as_raw_fd(), &mut cmd) }.map_err(io::Error::from)?;
+    if status != 0 {
+        return Err(DeviceError::new(format!("NVMe status {status:#x}")));
+    }
+    Ok(())
+}
+
+async fn disconnect_tcp(controller: &Subsystem, nqn: &str) -> Result<(), DeviceError> {
+    if controller.state.starts_with("delet") {
+        return Ok(());
+    }
+    let name = &controller.name;
+    let path = Path::new("/sys/class/nvme").join(name);
+    // Open before probing so a reused controller number can't redirect the write.
+    let mut delete = fs::OpenOptions::new()
+        .write(true)
+        .open(path.join("delete_controller"))?;
+    let verify = || -> Result<(), DeviceError> {
+        if fs::read_to_string(path.join("subsysnqn"))?.trim() != nqn
+            || fs::read_to_string(path.join("state"))?.trim() != controller.state
+        {
+            return Err(DeviceError::new(format!(
+                "Controller {name} changed during detach"
+            )));
+        }
+        Ok(())
+    };
+    verify()?;
+    if controller.state == "live" {
+        let ctrl = name.clone();
+        // A cancelled RPC must never continue from a delayed probe into deletion.
+        runtime::spawn_blocking(move || probe_admin(&ctrl))
+            .await
+            .map_err(|e| DeviceError::new(e.to_string()))?
+            .map_err(|e| DeviceError::new(format!("Admin probe failed on {name}: {e}")))?;
+        verify()?;
+        tracing::info!(name, nqn, "Admin probe completed before disconnect");
+    } else if controller.state != "connecting" {
+        return Err(DeviceError::new(format!("{name} is {}", controller.state)));
+    }
+    // A reconnecting HA path has no live admin queue to probe.
+    runtime::spawn_blocking(move || delete.write_all(b"1"))
+        .await
+        .map_err(|e| DeviceError::new(e.to_string()))??;
+    Ok(())
+}
+
 impl NvmfDetach {
     pub(super) fn new(name: DeviceName, uuid: &Uuid, device: &Device) -> NvmfDetach {
-        // todo: we can query this from $subsys/subsysnqn
-        let nqn = if std::env::var("MOAC").is_ok() {
-            format!("{}:nexus-{uuid}", utils::nvme_target_nqn_prefix())
-        } else {
-            format!("{}:{uuid}", utils::nvme_target_nqn_prefix())
-        };
+        let nqn = volume_nqn(uuid);
 
         let sys = Path::new(SYSFS);
         let devpath = Path::new(device.devpath());
@@ -401,26 +511,23 @@ impl Detach for NvmfDetach {
         // Note that we may find multiple controllers in case of ANA
         // We may encounter errors, but we can still clean the ones which we found correctly.
         let (controllers, error) = self.controllers();
-        let device = name.clone();
-        let controllers = runtime::spawn_blocking(move || {
-            controllers.iter().for_each(|c| {
-                let traddr = c.address.as_str();
-                let name = c.name.as_str();
-                let _ = c
-                    .disconnect()
-                    .inspect(|_| {
-                        tracing::info!(name, device, traddr, "Disconnecting NVMe controller...")
-                    })
-                    .inspect_err(
-                        |error| tracing::error!(%error, "Failed to disconnect NVMe controller"),
-                    );
-            });
-            controllers
-        })
-        .await
-        .map_err(|error| DeviceError::from(error.to_string()))?;
+        for controller in &controllers {
+            if controller.transport == "tcp" {
+                disconnect_tcp(controller, &nqn)
+                    .await
+                    .map_err(|e| DeviceError {
+                        message: e.to_string(),
+                        source: crate::error::DeviceErrorSource::NvmeDisconnect,
+                    })?;
+            } else {
+                let ctrl = controller.clone();
+                runtime::spawn_blocking(move || ctrl.disconnect())
+                    .await
+                    .map_err(|e| DeviceError::new(e.to_string()))??;
+            }
+        }
 
-        // Now we wait for the controllers to at least start deleting
+        // A TCP controller stuck in deleting (no IO) still belongs to this volume.
         let deadline = std::time::Duration::from_secs(15);
         let start: std::time::Instant = std::time::Instant::now();
         for mut controller in controllers.into_iter() {
@@ -430,7 +537,7 @@ impl Detach for NvmfDetach {
                 if controller.sync().is_err() {
                     tracing::info!(name, traddr, "Controller has been removed");
                     break;
-                } else if controller.state.starts_with("delet") {
+                } else if controller.transport != "tcp" && controller.state.starts_with("delet") {
                     tracing::info!(name, traddr, state = %controller.state, "Controller deleted/deleting");
                     break;
                 }

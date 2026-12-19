@@ -196,6 +196,16 @@ pub(crate) async fn detach(uuid: &Uuid, errheader: String) -> Result<(), Status>
         crate::mount::wait_fs_shutdown(&device_path, None).await?;
 
         if let Err(error) = device.detach().await {
+            if matches!(
+                error.source,
+                crate::error::DeviceErrorSource::NvmeDisconnect
+            ) {
+                return Err(failure!(
+                    Code::Unavailable,
+                    "{errheader} failed to detach device {device_path}: {}",
+                    error
+                ));
+            }
             return Err(failure!(
                 Code::Internal,
                 "{errheader} failed to detach device {device_path}: {error}"
@@ -894,6 +904,9 @@ impl node_server::Node for Node {
             format!("Failed to unstage volume {}:", msg.volume_id),
         )
         .await?;
+
+        crate::dev::nvmf::check_detached(&uuid)
+            .map_err(|e| failure!(Code::Unavailable, "Failed to unstage volume {uuid}: {}", e))?;
 
         req.info_ok();
         Ok(Response::new(NodeUnstageVolumeResponse {}))
