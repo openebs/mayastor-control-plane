@@ -186,6 +186,10 @@ pub enum Port {
     Number(i32),
     /// Specified using a name.
     Name(String),
+    /// Specified using a list of ports, where the first one which is found is used.
+    /// This is useful when the port name changes between versions of the target, ie: "nats" in
+    /// the newer versions of a helm chart and "client" in the older ones.
+    OneOf(Vec<Port>),
 }
 impl From<i32> for Port {
     fn from(port: i32) -> Self {
@@ -206,18 +210,36 @@ impl From<IntOrString> for Port {
     }
 }
 impl Port {
-    /// Returns the port name, if set.
-    pub(crate) fn name(&self) -> Option<&String> {
+    /// Returns true if the given service port is this port.
+    /// A port specified by number also matches an unnamed service port, as it has always done.
+    pub(crate) fn matches(&self, svc_port: &k8s_openapi::api::core::v1::ServicePort) -> bool {
         match self {
-            Port::Number(_) => None,
-            Port::Name(name) => Some(name),
+            Port::Number(number) => svc_port.name.is_none() || svc_port.port == *number,
+            Port::Name(name) => svc_port.name.as_ref() == Some(name),
+            Port::OneOf(ports) => ports.iter().any(|port| port.matches(svc_port)),
         }
     }
-    /// Returns the port number, if set.
-    pub(crate) fn number(&self) -> Option<i32> {
+    /// Returns the container port number of this port in the given pod.
+    fn resolve(&self, pod: &Pod) -> Result<i32, Error> {
         match self {
-            Port::Number(number) => Some(*number),
-            Port::Name(_) => None,
+            Port::Number(port) => Ok(*port),
+            Port::Name(name) => {
+                let spec = pod.spec.as_ref().context("Pod Spec is None")?;
+                let containers = &spec.containers;
+                let mut ports = containers.iter().filter_map(|c| c.ports.as_ref()).flatten();
+                let port = ports.find(|p| p.name.as_ref() == Some(name));
+                Ok(port.context("Port not found")?.container_port)
+            }
+            Port::OneOf(ports) => {
+                let mut result = Err(anyhow::anyhow!("No port specified").into());
+                for port in ports {
+                    result = port.resolve(pod);
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+                result
+            }
         }
     }
     /// Returns the port as a string.
@@ -225,6 +247,7 @@ impl Port {
         match self {
             Port::Number(number) => number.to_string(),
             Port::Name(name) => name.clone(),
+            Port::OneOf(ports) => ports.first().map(Port::any).unwrap_or_default(),
         }
     }
 }
@@ -320,18 +343,6 @@ impl Target {
             Some(port) => port,
         };
 
-        TargetPod::new(
-            pod.name_any(),
-            match port {
-                Port::Number(port) => *port,
-                Port::Name(name) => {
-                    let spec = pod.spec.as_ref().context("Pod Spec is None")?;
-                    let containers = &spec.containers;
-                    let mut ports = containers.iter().filter_map(|c| c.ports.as_ref()).flatten();
-                    let port = ports.find(|p| p.name.as_ref() == Some(name));
-                    port.context("Port not found")?.container_port
-                }
-            },
-        )
+        TargetPod::new(pod.name_any(), port.resolve(pod)?)
     }
 }

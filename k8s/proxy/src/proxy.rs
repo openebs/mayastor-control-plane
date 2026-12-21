@@ -153,7 +153,11 @@ impl Default for ConfigBuilder<Nats> {
         Self {
             target: kube_forward::Target::new(
                 kube_forward::TargetSelector::ServiceLabel(utils::NATS_LABEL.to_string()),
-                utils::NATS_PORT,
+                // The port name depends on the version of the NATS chart.
+                kube_forward::Port::OneOf(vec![
+                    utils::NATS_PORT_V2.into(),
+                    utils::NATS_PORT.into(),
+                ]),
                 utils::DEFAULT_NAMESPACE,
             ),
             timeout: Some(std::time::Duration::from_secs(5)),
