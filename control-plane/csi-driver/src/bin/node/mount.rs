@@ -362,6 +362,10 @@ pub(crate) async fn blockdevice_unmount(target: &str) -> Result<(), Error> {
 /// might not be completely shutdown.
 /// Specifically, this waits for the filesystem (eg: ext4) shutdown and the filesystem's journal
 /// shutdown: jbd2.
+///
+/// The wait is bounded: callers (`detach`, `unstage_fs_volume`) confirm the device is unmounted
+/// before calling, so once the grace period elapses a persisting shutdown entry means the journal
+/// is stuck rather than merely slow, and we proceed to disconnect (see `wait_file_removal`).
 pub(crate) async fn wait_fs_shutdown(device: &str, fstype: Option<String>) -> Result<(), Error> {
     let device_trim = device.replace("/dev/", "");
 
@@ -371,7 +375,7 @@ pub(crate) async fn wait_fs_shutdown(device: &str, fstype: Option<String>) -> Re
     if let Some(fstype) = fstype {
         let proc_fs_str = format!("/proc/fs/{fstype}/{device_trim}");
         let proc_fs = std::path::Path::new(&proc_fs_str);
-        wait_file_removal(proc_fs, start, timeout).await?;
+        wait_file_removal(proc_fs, device, start, timeout).await?;
     }
 
     let jbd2_pattern = format!("/proc/fs/jbd2/{device_trim}-*");
@@ -380,15 +384,25 @@ pub(crate) async fn wait_fs_shutdown(device: &str, fstype: Option<String>) -> Re
         .next()
         .and_then(|v| v.ok());
     if let Some(proc_jbd2) = proc_jbd2 {
-        wait_file_removal(&proc_jbd2, start, timeout).await?;
+        wait_file_removal(&proc_jbd2, device, start, timeout).await?;
     }
 
     Ok(())
 }
 
-/// Waits until a file is removed, up to a timeout.
+/// Waits until a `/proc/fs` shutdown entry is removed, up to a timeout.
+///
+/// On timeout the decision depends on whether the device is still mounted:
+/// - Still mounted: keep the original retryable `TimedOut` error so we never disconnect during an
+///   active journal commit on a live filesystem (the safety intent of 92fe5b0e).
+/// - Unmounted: proceed to disconnect. There is no live filesystem left to protect, and a persisting
+///   entry means the journal is stuck — its commit IO can be hung on the very device we are about to
+///   disconnect, so waiting for it to shut down deadlocks `NodeUnstageVolume` (kubelet retries
+///   forever, the VolumeAttachment never deletes). Disconnecting aborts the journal and lets the
+///   device tear down; the resulting page-write errors are benign post-umount noise.
 async fn wait_file_removal(
     proc: &std::path::Path,
+    device: &str,
     start: std::time::Instant,
     timeout: std::time::Duration,
 ) -> Result<(), Error> {
@@ -400,13 +414,28 @@ async fn wait_file_removal(
         tokio::time::sleep(check_interval).await;
         exists = proc.exists();
     }
-    match exists {
-        false => Ok(()),
-        true => Err(Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("Timed out waiting for '{proc_str}' to be removed"),
-        )),
+    if !exists {
+        return Ok(());
     }
+    if device_unmounted(device) {
+        tracing::warn!(
+            proc = proc_str,
+            device,
+            "filesystem shutdown entry persists after umount; journal stuck, proceeding with disconnect"
+        );
+        return Ok(());
+    }
+    Err(Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("Timed out waiting for '{proc_str}' to be removed"),
+    ))
+}
+
+/// True when no mount references the device. The journal of an unmounted device may linger (stuck
+/// commit IO); disconnecting it is safe and breaks the `NodeUnstageVolume` livelock. A still-mounted
+/// device must keep the shutdown guard.
+fn device_unmounted(device: &str) -> bool {
+    find_src_mounts(device, None).is_empty()
 }
 
 /// If the filesystem uuid doesn't match with the provided uuid, unmount the device.
