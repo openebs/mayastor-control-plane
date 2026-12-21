@@ -14,9 +14,6 @@ path = "src/bin/controller/main.rs"
 name = "csi-node"
 path = "src/bin/node/main.rs"
 
-[build-dependencies]
-tonic-build = { workspace = true }
-
 [dependencies]
 prost = { workspace = true }
 prost-types = { workspace = true }
