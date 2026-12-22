@@ -19,7 +19,7 @@ use stor_port::{
     },
 };
 use tokio::{
-    sync::{broadcast::error::TryRecvError, Mutex},
+    sync::{broadcast::error::TryRecvError, Mutex, RwLock},
     task::JoinHandle,
 };
 
@@ -142,22 +142,10 @@ impl WatchCfg {
     async fn add(
         &mut self,
         watch: &WatchParams,
-        store: Arc<Mutex<impl Store + 'static>>,
+        store: Arc<RwLock<impl Store + 'static>>,
     ) -> Result<(), SvcError> {
         if self.watches.iter().any(|item| &item.params == watch) {
             return Err(SvcError::WatchAlreadyExists {});
-        }
-
-        {
-            // make sure the target resource exists
-            let mut store = store.lock().await;
-            match store.get_kv(&self.watch_id.id.key()).await {
-                Ok(_) => Ok(()),
-                Err(StoreError::MissingEntry { .. }) => Err(SvcError::WatchResourceNotFound {
-                    kind: Self::resource_to_kind(&self.watch_id.id),
-                }),
-                Err(error) => Err(error.into()),
-            }?;
         }
 
         let handle = self.watch(watch, store).await?;
@@ -197,14 +185,22 @@ impl WatchCfg {
     async fn watch(
         &self,
         watch: &WatchParams,
-        store_arc: Arc<Mutex<impl Store + 'static>>,
+        store_arc: Arc<RwLock<impl Store + 'static>>,
     ) -> Result<WatchHandle, SvcError> {
-        let mut store = store_arc.lock().await;
+        let mut store = store_arc.write().await;
+        // Keep registry deletes from slipping between the existence check and subscription.
+        let id = &self.watch_id.id;
+        store.get_kv(&id.key()).await.map_err(|error| match error {
+            StoreError::MissingEntry { .. } => SvcError::WatchResourceNotFound {
+                kind: Self::resource_to_kind(id),
+            },
+            error => error.into(),
+        })?;
         let handle = {
             // start watching before writing to the store
-            let channel = store.watch_obj(&self.watch_id.id).await?;
+            let channel = store.watch_obj(id).await?;
             let watch = watch.clone();
-            let id = self.watch_id.id.clone();
+            let id = id.clone();
             let store = store_arc.clone();
             let (cancel_sender, cancel) = tokio::sync::broadcast::channel(1);
             let thread = tokio::spawn(async move {
@@ -225,7 +221,7 @@ impl WatchCfg {
         mut channel: StoreWatchReceiver,
         params: WatchParams,
         id: WatchResourceId,
-        store: Arc<Mutex<impl Store + 'static>>,
+        store: Arc<RwLock<impl Store + 'static>>,
     ) {
         let mut last_seen: Option<serde_json::Value> = None;
         loop {
@@ -357,7 +353,7 @@ impl WatchCfg {
     async fn reconnect_watch(
         cancel: &mut tokio::sync::broadcast::Receiver<()>,
         id: &WatchResourceId,
-        store: &Arc<Mutex<impl Store + 'static>>,
+        store: &Arc<RwLock<impl Store + 'static>>,
     ) -> Option<(serde_json::Value, StoreWatchReceiver)> {
         // we're still here so let's try to reconnect
         let mut tries = 0;
@@ -368,10 +364,11 @@ impl WatchCfg {
                 _ => return None,
             };
 
-            let mut store = store.lock().await;
+            let mut store = store.write().await;
             if store.online().await {
                 return Self::rewatch(id, store.deref_mut()).await;
             }
+            drop(store);
 
             backoff(&mut tries, Duration::from_secs(5)).await;
         }
