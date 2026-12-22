@@ -141,20 +141,18 @@ impl WatchCfg {
     /// Add a new watch element to this watch.
     async fn add(
         &mut self,
-        watch: &WatchParams,
-        store: Arc<RwLock<impl Store + 'static>>,
+        watch: WatchParams,
+        store: &Arc<RwLock<impl Store + 'static>>,
     ) -> Result<(), SvcError> {
-        if self.watches.iter().any(|item| &item.params == watch) {
+        if self.watches.iter().any(|item| item.params == watch) {
             return Err(SvcError::WatchAlreadyExists {});
         }
 
-        let handle = self.watch(watch, store).await?;
-
-        let watch = WatchParamsCfg {
-            params: watch.clone(),
+        let handle = self.watch(&watch, store).await?;
+        self.watches.push(WatchParamsCfg {
+            params: watch,
             handle: Some(handle),
-        };
-        self.watches.push(watch);
+        });
         Ok(())
     }
 
@@ -185,7 +183,7 @@ impl WatchCfg {
     async fn watch(
         &self,
         watch: &WatchParams,
-        store_arc: Arc<RwLock<impl Store + 'static>>,
+        store_arc: &Arc<RwLock<impl Store + 'static>>,
     ) -> Result<WatchHandle, SvcError> {
         let mut store = store_arc.write().await;
         // Keep registry deletes from slipping between the existence check and subscription.
@@ -196,22 +194,19 @@ impl WatchCfg {
             },
             error => error.into(),
         })?;
-        let handle = {
-            // start watching before writing to the store
-            let channel = store.watch_obj(id).await?;
-            let watch = watch.clone();
-            let id = id.clone();
-            let store = store_arc.clone();
-            let (cancel_sender, cancel) = tokio::sync::broadcast::channel(1);
-            let thread = tokio::spawn(async move {
-                Self::watch_worker(cancel, channel, watch, id, store).await;
-            });
-            Arc::new((cancel_sender, thread))
-        };
-        // now record the watch in the store
-        // if this fails the watch will be cancelled
+        let channel = store.watch_obj(id).await?;
+        let (cancel_sender, cancel) = tokio::sync::broadcast::channel(1);
+        let thread = tokio::spawn(Self::watch_worker(
+            cancel,
+            channel,
+            watch.clone(),
+            id.clone(),
+            Arc::clone(store_arc),
+        ));
+
+        // A failed write drops the sender and closes the worker's cancellation channel.
         store.put_obj(self).await.context(SvcStoreError {})?;
-        Ok(handle)
+        Ok(Arc::new((cancel_sender, thread)))
     }
 
     /// Worker thread which listens for events from the store (etcd) for a
@@ -448,8 +443,7 @@ impl StoreWatch {
         };
 
         let mut watch_cfg = watch_cfg.lock().await;
-        watch_cfg.add(&watch, self.registry.store().clone()).await?;
-        Ok(())
+        watch_cfg.add(watch, self.registry.store()).await
     }
 
     /// Delete existing watch with the given parameters.
