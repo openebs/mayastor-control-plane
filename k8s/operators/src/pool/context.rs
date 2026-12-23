@@ -1278,7 +1278,7 @@ impl ResourceContext {
         }
 
         if let Some(status) = &self.status {
-            let mut new_status = DiskPoolStatus::from(pool);
+            let mut new_status = DiskPoolStatus::from(pool).with_conditions(self);
             if self.metadata.deletion_timestamp.is_some() {
                 new_status.cr_state = CrPoolState::Terminating;
             }
