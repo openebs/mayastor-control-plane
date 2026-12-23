@@ -1375,7 +1375,11 @@ fn node_spread_combinations<'a>(
                     return false; // anti-affinity for the replica nodes
                 }
 
-                let Some(node) = specs.nodes.get(&candidate.node).map(|n| n.lock()) else {
+                let Some(node) = specs
+                    .nodes
+                    .get_registered(&candidate.node)
+                    .map(|n| n.lock())
+                else {
                     return false; // should not happen, but just in case
                 };
                 for key in keys.keys() {

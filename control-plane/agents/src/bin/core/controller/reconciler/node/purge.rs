@@ -34,8 +34,14 @@ impl TaskPoller for NodePurgeReconciler {
             if !node.status.purging() {
                 continue;
             }
-            let mut node_guard = context.registry().specs().guarded_node(node.id()).await?;
-            results.push(resume_node_purge(context, &mut node_guard).await);
+            results.push(match context.registry().guarded_node(node.id()).await {
+                // The guard can now refer to a refreshed or re-registered node.
+                Ok(mut guard) if guard.as_ref().status.purging() => {
+                    resume_node_purge(context, &mut guard).await
+                }
+                Ok(_) => continue,
+                Err(error) => Err(error),
+            });
         }
         Self::squash_results(results)
     }

@@ -251,6 +251,24 @@ pub struct NodeRuntimeMetadata {
     pub pool_count: u64,
 }
 
+impl From<&transport::Register> for NodeSpec {
+    fn from(node: &transport::Register) -> Self {
+        let mut spec = Self::new(
+            node.id.clone(),
+            node.grpc_endpoint,
+            NodeLabels::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        spec.apply_registration(node);
+        spec
+    }
+}
+
 impl NodeSpec {
     /// Return a new `Self`.
     #[allow(clippy::too_many_arguments)]
@@ -283,6 +301,36 @@ impl NodeSpec {
             shutdown,
             metadata: NodeMetadata::default(),
         }
+    }
+
+    /// Check the persisted fields reported by an io-engine heartbeat.
+    pub fn matches_registration(&self, node: &transport::Register) -> bool {
+        !self.shutdown
+            && self.endpoint == node.grpc_endpoint
+            && self.node_nqn == node.node_nqn
+            && self.features == node.features
+            && self.bugfixes == node.bugfixes
+            && self.version == node.version
+            && self.transport_caps == node.transport_caps
+            && self.nvmf_target == node.nvmf_target
+    }
+
+    /// Refresh registration fields without changing operator-managed state.
+    pub fn apply_registration(&mut self, node: &transport::Register) {
+        self.endpoint = node.grpc_endpoint;
+        self.node_nqn.clone_from(&node.node_nqn);
+        self.features.clone_from(&node.features);
+        self.bugfixes.clone_from(&node.bugfixes);
+        self.version.clone_from(&node.version);
+        self.transport_caps.clone_from(&node.transport_caps);
+        self.nvmf_target.clone_from(&node.nvmf_target);
+        self.shutdown = false;
+    }
+
+    /// Preserve fields that are not stored in etcd when refreshing a registration.
+    pub fn copy_runtime_from(&mut self, current: &Self) {
+        self.metadata.runtime = current.metadata.runtime.clone();
+        self.draining_timestamp = current.draining_timestamp;
     }
 
     /// Node Nvme HOSTNQN.

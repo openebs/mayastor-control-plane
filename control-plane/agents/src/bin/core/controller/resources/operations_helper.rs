@@ -124,6 +124,25 @@ pub(crate) trait GuardedOperationsHelper:
         UpdateOp = Self::UpdateOp,
     >;
 
+    /// Keep the cached revision in step with writes made under this operation guard.
+    async fn store_spec(&self, registry: &Registry, spec: &Self::Inner) -> Result<(), SvcError> {
+        let revision = self.lock().mod_revision();
+        let Some(revision) = revision else {
+            return registry.store_obj(spec).await;
+        };
+        let committed = registry.store_obj_cas(spec, revision).await?;
+        self.lock().confirm_store(committed);
+        Ok(())
+    }
+
+    async fn delete_stored_spec(&self, registry: &Registry, key: &str) -> Result<(), SvcError> {
+        let revision = self.lock().mod_revision();
+        match revision {
+            Some(revision) => registry.delete_kv_cas(key, revision).await,
+            None => registry.delete_kv(&key).await,
+        }
+    }
+
     /// Start a create operation and attempt to log the transaction to the store.
     /// In case of error, the log is undone and an error is returned.
     /// Also updates it's inner value to the operation.
@@ -198,7 +217,7 @@ pub(crate) trait GuardedOperationsHelper:
                 let mut spec_clone = self.lock().clone();
                 spec_clone.commit_op();
 
-                let stored = registry.store_obj(&spec_clone).await;
+                let stored = self.store_spec(registry, &spec_clone).await;
                 match stored {
                     Ok(_) => {
                         self.complete_op();
@@ -263,7 +282,7 @@ pub(crate) trait GuardedOperationsHelper:
             OnCreateFail::LeaveAsIs => {
                 let mut spec_clone = self.lock().clone();
                 spec_clone.clear_op();
-                let stored = registry.store_obj(&spec_clone).await;
+                let stored = self.store_spec(registry, &spec_clone).await;
                 match stored {
                     Ok(_) => {
                         self.lock().clear_op();
@@ -278,7 +297,7 @@ pub(crate) trait GuardedOperationsHelper:
                 // Let the garbage collector delete the spec gracefully.
                 // This will ensure we'll delete previously created resources.
                 let spec = self.lock().fail_creating_to_deleting();
-                registry.store_obj(&spec).await.ok();
+                self.store_spec(registry, &spec).await.ok();
                 // TODO: we could use this to reconcile quicker?
                 if std::env::var("CREATING_DELETING_NOTIFY").is_ok() {
                     registry
@@ -305,7 +324,10 @@ pub(crate) trait GuardedOperationsHelper:
         let spec_clone = self.lock().clone();
 
         // Attempt to delete the spec from the persistent store.
-        match registry.delete_kv(&spec_clone.key().key()).await {
+        match self
+            .delete_stored_spec(registry, &spec_clone.key().key())
+            .await
+        {
             Ok(_) => {
                 // Delete the spec from the registry.
                 self.remove_spec(registry);
@@ -412,7 +434,7 @@ pub(crate) trait GuardedOperationsHelper:
 
                 let mut spec_clone = self.lock().clone();
                 spec_clone.commit_op();
-                let deleted = registry.delete_kv(&key.key()).await;
+                let deleted = self.delete_stored_spec(registry, &key.key()).await;
                 match deleted {
                     Ok(_) => {
                         self.remove_spec(registry);
@@ -429,7 +451,7 @@ pub(crate) trait GuardedOperationsHelper:
             Err(error) => {
                 let mut spec_clone = self.lock().clone();
                 spec_clone.clear_op();
-                let stored = registry.store_obj(&spec_clone).await;
+                let stored = self.store_spec(registry, &spec_clone).await;
                 let mut spec = self.lock();
                 match stored {
                     Ok(_) => {
@@ -496,7 +518,7 @@ pub(crate) trait GuardedOperationsHelper:
                     return Ok(val);
                 }
                 spec_clone.commit_op();
-                let stored = registry.store_obj(&spec_clone).await;
+                let stored = self.store_spec(registry, &spec_clone).await;
                 match stored {
                     Ok(_) => {
                         self.complete_op();
@@ -514,7 +536,7 @@ pub(crate) trait GuardedOperationsHelper:
                     return Err(error);
                 }
                 spec_clone.clear_op();
-                let stored = registry.store_obj(&spec_clone).await;
+                let stored = self.store_spec(registry, &spec_clone).await;
                 let mut spec = self.lock();
                 match stored {
                     Ok(_) => {
@@ -549,7 +571,7 @@ pub(crate) trait GuardedOperationsHelper:
             Err(error) => {
                 let mut spec_clone = spec_clone.clone();
                 spec_clone.clear_op();
-                let stored = registry.store_obj(&spec_clone).await;
+                let stored = self.store_spec(registry, &spec_clone).await;
                 let mut spec = self.lock();
                 match stored {
                     Ok(_) => {
@@ -620,7 +642,7 @@ pub(crate) trait GuardedOperationsHelper:
         match spec_clone.operation_result() {
             Some(Some(true)) => {
                 spec_clone.commit_op();
-                let result = registry.store_obj(&spec_clone).await;
+                let result = self.store_spec(registry, &spec_clone).await;
                 if result.is_ok() {
                     self.complete_op();
                 }
@@ -628,7 +650,7 @@ pub(crate) trait GuardedOperationsHelper:
             }
             Some(Some(false)) => {
                 spec_clone.clear_op();
-                let result = registry.store_obj(&spec_clone).await;
+                let result = self.store_spec(registry, &spec_clone).await;
                 if result.is_ok() {
                     self.lock().clear_op();
                 }
@@ -638,7 +660,7 @@ pub(crate) trait GuardedOperationsHelper:
                 // we must have crashed... we could check the node to see what the
                 // current state is but for now assume failure
                 spec_clone.clear_op();
-                let result = registry.store_obj(&spec_clone).await;
+                let result = self.store_spec(registry, &spec_clone).await;
                 if result.is_ok() {
                     self.lock().clear_op();
                 }
@@ -659,7 +681,7 @@ pub(crate) trait GuardedOperationsHelper:
         Self::Inner: SpecTransaction<O>,
         Self::Inner: StorableObject,
     {
-        if let Err(error) = registry.store_obj(spec_clone).await {
+        if let Err(error) = self.store_spec(registry, spec_clone).await {
             let mut spec = self.lock();
             spec.clear_op();
             Err(error)
@@ -1034,13 +1056,15 @@ impl ResourceSpecsLocked {
 
     /// Deserialise a vector of serde_json values into specific spec types.
     /// If deserialisation fails for any object, return an error.
-    fn deserialise_specs<T>(values: Vec<serde_json::Value>) -> Result<Vec<T>, serde_json::Error>
+    fn deserialise_specs<T>(
+        values: Vec<(String, serde_json::Value, i64)>,
+    ) -> Result<Vec<T>, serde_json::Error>
     where
         T: DeserializeOwned,
     {
         values
             .into_iter()
-            .map(serde_json::from_value)
+            .map(|(_, value, _)| serde_json::from_value(value))
             .collect::<Result<Vec<_>, serde_json::Error>>()
     }
 
@@ -1060,13 +1084,12 @@ impl ResourceSpecsLocked {
                 })?;
         }
         let prefix = key_prefix_obj(spec_type, API_VERSION);
-        let store_entries = store
-            .get_values_paged_all(&prefix, etcd_max_page_size)
+        let store_values = store
+            .get_values_paged_all_with_revisions(&prefix, etcd_max_page_size)
             .await
             .map_err(|e| SpecError::StoreGet {
                 source: Box::new(e),
             })?;
-        let store_values = store_entries.into_iter().map(|e| e.1).collect();
 
         let mut resource_specs = self.0.write();
         match spec_type {
@@ -1083,11 +1106,12 @@ impl ResourceSpecsLocked {
                 resource_specs.affinity_groups.populate(ag_specs);
             }
             StorableObjectType::NodeSpec => {
-                let specs =
-                    Self::deserialise_specs::<NodeSpec>(store_values).context(Deserialise {
-                        obj_type: StorableObjectType::NodeSpec,
+                resource_specs
+                    .nodes
+                    .populate_versioned(store_values)
+                    .context(Deserialise {
+                        obj_type: spec_type,
                     })?;
-                resource_specs.nodes.populate(specs);
             }
             StorableObjectType::NexusSpec => {
                 let specs =
@@ -1119,11 +1143,12 @@ impl ResourceSpecsLocked {
                 resource_specs.volume_snapshots.populate(specs);
             }
             StorableObjectType::AppNodeSpec => {
-                let specs =
-                    Self::deserialise_specs::<AppNodeSpec>(store_values).context(Deserialise {
-                        obj_type: StorableObjectType::AppNodeSpec,
+                resource_specs
+                    .app_nodes
+                    .populate_versioned(store_values)
+                    .context(Deserialise {
+                        obj_type: spec_type,
                     })?;
-                resource_specs.app_nodes.populate(specs);
             }
             _ => {
                 // Not all spec types are persisted in the store.

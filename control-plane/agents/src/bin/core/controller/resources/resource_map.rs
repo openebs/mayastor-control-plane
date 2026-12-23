@@ -37,6 +37,13 @@ where
         self.map.get(key)
     }
 
+    /// A waiter may have acquired an old resource after its id was removed and reused.
+    pub(crate) fn is_current(&self, resource: &ResourceMutex<S>) -> bool {
+        self.get(resource.uid()).is_some_and(|current| {
+            std::sync::Arc::ptr_eq(current.immutable_ref(), resource.immutable_ref())
+        })
+    }
+
     /// Insert an element or update an existing entry in the map.
     pub(crate) fn insert(&mut self, value: S) -> ResourceMutex<S> {
         match self.map.get(value.uid()) {
@@ -46,17 +53,48 @@ where
                 entry.clone()
             }
             None => {
-                let key = value.uid().clone();
                 let resource: ResourceMutex<S> = value.into();
-                self.map.insert(key, resource.clone());
+                self.map.insert(resource.uid().clone(), resource.clone());
                 resource
             }
         }
     }
 
+    /// Publish a fresh resource so waiters on the previous registration cannot target it.
+    pub(crate) fn insert_registered(&mut self, value: S, revision: i64) {
+        let resource: ResourceMutex<S> = value.into();
+        resource.lock().confirm_store(revision);
+        self.map.insert(resource.uid().clone(), resource);
+    }
+
+    /// Only nodes with a confirmed revision are visible, including during re-registration.
+    pub(crate) fn get_registered(&self, key: &I) -> Option<&ResourceMutex<S>> {
+        self.get(key).filter(|r| r.lock().mod_revision().is_some())
+    }
+
+    /// Iterate only nodes whose first registration has been confirmed.
+    pub(crate) fn registered(&self) -> impl Iterator<Item = &ResourceMutex<S>> {
+        self.values().filter(|r| r.lock().mod_revision().is_some())
+    }
+
     /// Remove an element from the map.
     pub(crate) fn remove(&mut self, key: &I) {
         self.map.swap_remove(key);
+    }
+
+    /// Retain each node's revision from the same page as its spec.
+    pub(crate) fn populate_versioned(
+        &mut self,
+        entries: Vec<(String, serde_json::Value, i64)>,
+    ) -> Result<(), serde_json::Error>
+    where
+        S: serde::de::DeserializeOwned,
+    {
+        assert!(self.map.is_empty());
+        for (_, value, revision) in entries {
+            self.insert_registered(serde_json::from_value(value)?, revision);
+        }
+        Ok(())
     }
 
     /// Populate the resource map.

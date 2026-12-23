@@ -1,7 +1,10 @@
 use agents::errors::SvcError;
 
 use stor_port::types::v0::{
-    store::node::{DrainingVolumes, NodeOperation, NodeSpec},
+    store::{
+        node::{DrainingVolumes, NodeOperation, NodeSpec},
+        SpecStatus,
+    },
     transport::{DestroyNode, DestroyPool, NodeDeleteResult, NodeId, NodeStatus},
 };
 
@@ -9,7 +12,10 @@ use crate::controller::{
     registry::Registry,
     resources::{
         operations::{ResourceCordon, ResourceDrain, ResourceLabel, ResourceLifecycle},
-        operations_helper::{analyze_snapshot_loss, analyze_volume_loss, GuardedOperationsHelper},
+        operations_helper::{
+            analyze_snapshot_loss, analyze_volume_loss, GuardedOperationsHelper,
+            SpecOperationsHelper,
+        },
         OperationGuardArc,
     },
 };
@@ -227,7 +233,7 @@ impl OperationGuardArc<NodeSpec> {
     /// Purge a node and all its resources (pools, replicas, nexuses, snapshots).
     ///
     /// Pre-flight validation (offline, cordoned, accept flags, loss analysis)
-    /// runs before any operation is logged. Once `start_destroy_for_purge` marks
+    /// runs before any operation is logged. Once the store marks
     /// the node as Purging, all destructive work is captured and passed through
     /// `complete_destroy` — ensuring the pending op is always resolved.
     ///
@@ -239,7 +245,7 @@ impl OperationGuardArc<NodeSpec> {
         request: &DestroyNode,
     ) -> Result<NodeDeleteResult, SvcError> {
         let node_id = request.id.clone();
-        let node_spec = self.as_ref().clone();
+        let mut node_spec = self.as_ref().clone();
         let resuming = node_spec.status.purging();
 
         if !resuming {
@@ -247,9 +253,13 @@ impl OperationGuardArc<NodeSpec> {
             Self::validate_purge_preconditions(registry, request, &node_spec).await?;
         }
 
-        // Mark node as Purging BEFORE any destructive work.
-        // From here on, errors must go through complete_destroy.
-        self.start_destroy_for_purge(registry).await?;
+        // Publishing Purging before CAS succeeds could make the reconciler skip pre-flight
+        // validation on a stale node. Stage the operation on the guarded snapshot.
+        node_spec.busy()?;
+        node_spec.status = SpecStatus::Purging;
+        node_spec.start_destroy_op();
+        self.persist_node(registry, node_spec, self.confirmed_revision()?)
+            .await?;
 
         // Capture all destructive work results.
         let purge_result = Self::purge_node_resources(registry, &node_id, request).await;
@@ -343,7 +353,7 @@ impl OperationGuardArc<NodeSpec> {
 
     /// Perform all destructive purge work: pool cordon+purge and nexus cleanup.
     ///
-    /// Called after `start_destroy_for_purge`. The caller wraps the result in
+    /// Called after the purge intent is persisted. The caller wraps the result in
     /// `complete_destroy` to ensure the pending op is always resolved.
     async fn purge_node_resources(
         registry: &Registry,

@@ -428,12 +428,8 @@ impl ResourceSpecsLocked {
 
     /// Get the node where the replica `id` resides on, if it exists.
     pub(crate) fn replica_node_spec(&self, id: &ReplicaId) -> Option<NodeSpec> {
-        let node_id = self.replica_id_node(id);
-        if let Some(node_id) = node_id {
-            let specs = self.read();
-            return specs.nodes.get(&node_id).map(|n| n.lock().clone());
-        };
-        None
+        let node_id = self.replica_id_node(id)?;
+        self.node(&node_id).ok()
     }
 
     /// Get or Create the resourced PoolSpec for the given request.

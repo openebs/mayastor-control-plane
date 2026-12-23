@@ -25,6 +25,7 @@ use crate::{
     SimArgs, ThinArgs,
 };
 use agents::errors::SvcError;
+use futures::FutureExt;
 use grpc::tls::IoEngineTls;
 use std::{
     collections::HashMap,
@@ -576,10 +577,20 @@ impl Registry {
         &self,
         key: &O::Key,
     ) -> Result<(O, i64), SvcError> {
+        let (object, revision, _) = self.load_obj_with_revisions::<O>(key).await?;
+        Ok((object, revision))
+    }
+
+    /// Read both revisions so recovery can distinguish an update from a recreated key.
+    pub(crate) async fn load_obj_with_revisions<O: StorableObject>(
+        &self,
+        key: &O::Key,
+    ) -> Result<(O, i64, i64), SvcError> {
         let store = self.store.clone();
         match tokio::time::timeout(self.store_timeout, async move {
             let mut store = store.lock().await;
-            Self::op_with_threshold(async move { store.get_obj(key).await }).await
+            // Keep the same boxed RPC boundary as StoreObj::get_obj for deep reconciler futures.
+            Self::op_with_threshold(store.get_obj_with_revisions::<O>(key).boxed()).await
         })
         .await
         {
@@ -615,6 +626,20 @@ impl Registry {
                 timeout: self.store_timeout,
             })),
         }
+    }
+
+    /// Delete only the registration we observed, preserving any newer incarnation.
+    pub(crate) async fn delete_kv_cas(&self, key: &str, revision: i64) -> Result<(), SvcError> {
+        tokio::time::timeout(self.store_timeout, async {
+            let mut store = self.store.lock().await;
+            Self::op_with_threshold(store.delete_kv_cas(key, revision)).await
+        })
+        .await
+        .map_err(|_| StoreError::Timeout {
+            operation: "Delete_CAS".to_string(),
+            timeout: self.store_timeout,
+        })?
+        .map_err(Into::into)
     }
 
     /// Serialized delete to the persistent store, with a prefix.

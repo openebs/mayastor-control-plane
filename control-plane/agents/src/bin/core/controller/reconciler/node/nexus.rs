@@ -47,8 +47,10 @@ impl TaskPoller for NodeNexusReconciler {
         let mut results = Vec::with_capacity(nodes.len());
 
         for node in nodes {
-            let mut node_spec = context.registry().specs().guarded_node(node.id()).await?;
-            results.push(check_and_drain_node(context, &mut node_spec).await);
+            results.push(match context.registry().guarded_node(node.id()).await {
+                Ok(mut guard) => check_and_drain_node(context, &mut guard).await,
+                Err(error) => Err(error),
+            });
         }
         Self::squash_results(results)
     }

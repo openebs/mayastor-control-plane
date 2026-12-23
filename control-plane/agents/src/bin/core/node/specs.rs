@@ -5,80 +5,176 @@ use crate::controller::{
             GuardedOperationsHelper, OperationSequenceGuard, ResourceSpecs, ResourceSpecsLocked,
             SpecOperationsHelper,
         },
-        OperationGuardArc, ResourceMutex,
+        OperationGuardArc, ResourceMutex, UpdateInnerValue,
     },
 };
 use agents::errors::{NodeNotFound, SvcError};
 use snafu::OptionExt;
 use stor_port::{
+    pstor::StorableObject,
     transport_api::ResourceKind,
     types::v0::{
         store::{
-            node::{NodeLabelOp, NodeLabels, NodeOperation, NodeSpec, NodeUnLabelOp},
+            node::{NodeLabelOp, NodeOperation, NodeSpec, NodeUnLabelOp},
             SpecStatus, SpecTransaction,
         },
         transport::{Deregister, NodeBugFix, NodeId, Register},
     },
 };
 
+impl Registry {
+    /// Acquire the current node and resolve any unconfirmed registration before a full-spec write.
+    pub(crate) async fn guarded_node(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<OperationGuardArc<NodeSpec>, SvcError> {
+        let node = self.specs().node_rsc(node_id)?;
+        let mut guard = self.specs().guard_current_node(node).await?;
+        let pending = guard.lock().store_pending();
+        if pending {
+            match self.recover_registration(&guard).await {
+                Ok((stored, revision)) => self.refresh_node(&mut guard, stored, revision).await?,
+                Err(error @ SvcError::NodeNotFound { .. }) => return Err(error),
+                Err(SvcError::StoreMissingEntry { .. }) => {
+                    self.forget_node(node_id).await;
+                    return Err(SvcError::NodeNotFound {
+                        node_id: node_id.clone(),
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%node_id, %error, "Failed to recover node registration");
+                    return Err(SvcError::StoreDirty {
+                        kind: ResourceKind::Node,
+                        id: node_id.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(guard)
+    }
+
+    /// Called under the old generation's guard after etcd confirms its removal.
+    async fn forget_node(&self, id: &NodeId) {
+        self.nodes().write().await.remove(id);
+        self.specs().remove_node(id);
+    }
+
+    async fn refresh_node(
+        &self,
+        guard: &mut OperationGuardArc<NodeSpec>,
+        stored: NodeSpec,
+        revision: i64,
+    ) -> Result<(), SvcError> {
+        if guard.lock().mod_revision().is_none() {
+            self.specs()
+                .write()
+                .nodes
+                .insert_registered(stored, revision);
+        } else {
+            let previous_version = guard.as_ref().label_version();
+            guard.commit_node(stored, revision);
+            guard.update();
+            if guard.as_ref().label_version() == previous_version {
+                return Ok(());
+            }
+        }
+        // A matching heartbeat will now skip the normal registration path.
+        self.update_label_version().await
+    }
+
+    /// Only recover in place if the key still belongs to the guarded node.
+    async fn load_node(
+        &self,
+        guard: &OperationGuardArc<NodeSpec>,
+    ) -> Result<(NodeSpec, i64), SvcError> {
+        let node = guard.as_ref();
+        let (stored, revision, created) = self
+            .load_obj_with_revisions::<NodeSpec>(&node.key())
+            .await?;
+        // A key created after our last confirmed write must be a different incarnation,
+        // even if its fields are identical. Invalidate this guard and its waiters.
+        let cached = guard.lock().mod_revision();
+        if cached.is_some_and(|last| created > last) {
+            self.nodes().write().await.remove(node.id());
+            self.specs()
+                .write()
+                .nodes
+                .insert_registered(stored, revision);
+            self.update_label_version().await?;
+            return Err(SvcError::NodeNotFound {
+                node_id: node.id().clone(),
+            });
+        }
+        Ok((stored, revision))
+    }
+
+    async fn recover_registration(
+        &self,
+        guard: &OperationGuardArc<NodeSpec>,
+    ) -> Result<(NodeSpec, i64), SvcError> {
+        let (stored, revision) = self.load_node(guard).await?;
+        // Advance the revision so a timed-out CAS cannot land after this read.
+        let committed = self.store_obj_cas(&stored, revision).await?;
+        Ok((stored, committed))
+    }
+}
+
 impl ResourceSpecsLocked {
-    /// Create a node spec for the register request
+    /// Reject a waiter if its node was removed or replaced while it waited.
+    async fn guard_current_node(
+        &self,
+        node: ResourceMutex<NodeSpec>,
+    ) -> Result<OperationGuardArc<NodeSpec>, SvcError> {
+        let guard = node.operation_guard_wait().await?;
+        if !self.read().nodes.is_current(&guard) {
+            return Err(SvcError::NodeNotFound {
+                node_id: guard.as_ref().id().clone(),
+            });
+        }
+        Ok(guard)
+    }
+
+    /// Register the node, returning whether the spec was persisted.
     pub(crate) async fn register_node(
         &self,
         registry: &Registry,
         node: &Register,
     ) -> Result<bool, SvcError> {
-        let (changed, node) = {
-            let mut specs = self.write();
-            match specs.nodes.get(&node.id) {
-                Some(node_spec) => {
-                    let mut node_spec = node_spec.lock();
-                    // todo: add custom PartialEq?
-                    let changed = node_spec.endpoint() != node.grpc_endpoint
-                        || node_spec.node_nqn() != &node.node_nqn
-                        || node_spec.features() != &node.features
-                        || node_spec.bugfixes() != &node.bugfixes
-                        || node_spec.version() != &node.version
-                        || node_spec.transport_caps() != &node.transport_caps
-                        || node_spec.nvmf_target() != &node.nvmf_target
-                        || node_spec.is_shutdown();
-
-                    if changed {
-                        node_spec.set_endpoint(node.grpc_endpoint);
-                        node_spec.set_nqn(node.node_nqn.clone());
-                        node_spec.set_features(node.features.clone());
-                        node_spec.set_bugfixes(node.bugfixes.clone());
-                        node_spec.set_version(node.version.clone());
-                        node_spec.set_transport_caps(node.transport_caps.clone());
-                        node_spec.set_nvmf_target(node.nvmf_target.clone());
-                        node_spec.set_shutdown(false);
-                    }
-
-                    (changed, node_spec.clone())
-                }
-                None => {
-                    let node = NodeSpec::new(
-                        node.id.clone(),
-                        node.grpc_endpoint,
-                        NodeLabels::new(),
-                        None,
-                        node.node_nqn.clone(),
-                        node.features.clone(),
-                        node.bugfixes.clone(),
-                        node.version.clone(),
-                        false,
-                    )
-                    .with_transport_caps(node.transport_caps.clone())
-                    .with_nvmf_target(node.nvmf_target.clone());
-                    specs.nodes.insert(node.clone());
-                    (true, node)
-                }
+        let (guard, next, revision) = loop {
+            let resource = {
+                let mut specs = self.write();
+                let Some(resource) = specs.nodes.get(&node.id).cloned() else {
+                    let next = NodeSpec::from(node);
+                    let pending = specs.nodes.insert(next.clone());
+                    break (pending.operation_guard()?, next, 0);
+                };
+                resource
+            };
+            let guard = self.guard_current_node(resource).await?;
+            let current = guard.as_ref();
+            let pending = guard.lock().store_pending();
+            if !pending && current.matches_registration(node) {
+                return Ok(false);
             }
+            // Refreshing from etcd would discard an operation still awaiting reconciliation.
+            current.busy()?;
+            let (mut next, revision) = if pending {
+                match registry.load_node(&guard).await {
+                    Err(SvcError::StoreMissingEntry { .. }) => {
+                        // Invalidate old waiters and rebuild from the registration alone.
+                        registry.forget_node(&node.id).await;
+                        continue;
+                    }
+                    result => result?,
+                }
+            } else {
+                (current.clone(), guard.confirmed_revision()?)
+            };
+            next.apply_registration(node);
+            break (guard, next, revision);
         };
-        if changed {
-            registry.store_obj(&node).await?;
-        }
-        Ok(changed)
+        guard.persist_node(registry, next, revision).await?;
+        Ok(true)
     }
 
     /// Deregister the node by marking it as shutdown.
@@ -87,29 +183,26 @@ impl ResourceSpecsLocked {
         registry: &Registry,
         node: &Deregister,
     ) -> Result<(), SvcError> {
-        let node = {
-            let specs = self.write();
-            let Some(node_spec) = specs.nodes.get(&node.id) else {
-                return Ok(());
-            };
-
-            let mut node_spec = node_spec.lock();
-
-            if node_spec.is_shutdown() {
-                return Ok(());
-            }
-            node_spec.set_shutdown(true);
-            node_spec.clone()
+        let Some(resource) = self.read().nodes.get(&node.id).cloned() else {
+            return Ok(());
         };
-
-        registry.store_obj(&node).await
+        let guard = self.guard_current_node(resource).await?;
+        if guard.as_ref().is_shutdown() && !guard.lock().store_pending() {
+            return Ok(());
+        }
+        let mut next = guard.as_ref().clone();
+        next.busy()?;
+        next.set_shutdown(true);
+        guard
+            .persist_node(registry, next, guard.confirmed_revision()?)
+            .await
     }
 
     /// Get node spec by its `NodeId`
     pub(crate) fn node_rsc(&self, node_id: &NodeId) -> Result<ResourceMutex<NodeSpec>, SvcError> {
         self.read()
             .nodes
-            .get(node_id)
+            .get_registered(node_id)
             .cloned()
             .context(NodeNotFound {
                 node_id: node_id.to_owned(),
@@ -121,18 +214,9 @@ impl ResourceSpecsLocked {
         self.node_rsc(node_id).map(|n| n.lock().clone())
     }
 
-    /// Get guarded cloned node spec by its `NodeId`
-    pub async fn guarded_node(
-        &self,
-        node_id: &NodeId,
-    ) -> Result<OperationGuardArc<NodeSpec>, SvcError> {
-        let node = self.node_rsc(node_id)?;
-        node.operation_guard_wait().await
-    }
-
     /// Get all locked node specs
     pub(crate) fn nodes_rsc(&self) -> Vec<ResourceMutex<NodeSpec>> {
-        self.read().nodes.to_vec()
+        self.read().nodes.registered().cloned().collect()
     }
 
     /// Get all node specs cloned
@@ -149,14 +233,43 @@ impl ResourceSpecsLocked {
     pub(crate) async fn reconcile_dirty_nodes(&self, registry: &Registry) -> bool {
         let mut pending_ops = false;
 
-        let nodes = self.nodes_rsc();
+        // A first registration can commit but lose its reply and never send another heartbeat.
+        let mut nodes = self.read().nodes.to_vec();
+        nodes.retain(|node| {
+            let current = node.lock();
+            current.has_pending_op() || current.mod_revision().is_none()
+        });
         for node in nodes {
-            // Skip nodes with no pending operation to avoid unnecessary guard
-            // acquisition. This keeps the reconciler low-cost for healthy nodes.
-            if !node.lock().has_pending_op() {
-                continue;
-            }
             if let Ok(mut guard) = node.operation_guard() {
+                if !self.read().nodes.is_current(&guard) {
+                    continue;
+                }
+                // A failed write may have committed, or another writer may have won.
+                // Only retry the pending operation against its original revision.
+                let id = guard.as_ref().id().clone();
+                match registry.load_node(&guard).await {
+                    Ok((stored, revision)) if guard.lock().mod_revision() != Some(revision) => {
+                        pending_ops |= stored.has_pending_op();
+                        if let Err(error) =
+                            registry.refresh_node(&mut guard, stored, revision).await
+                        {
+                            tracing::warn!(%id, %error, "Failed to refresh node label version");
+                            pending_ops = true;
+                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(SvcError::NodeNotFound { .. }) => continue,
+                    Err(SvcError::StoreMissingEntry { .. }) => {
+                        registry.forget_node(&id).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%id, %error, "Failed to reload dirty node");
+                        pending_ops = true;
+                        continue;
+                    }
+                }
                 if !guard.handle_incomplete_ops(registry).await {
                     pending_ops = true;
                 }
@@ -167,24 +280,18 @@ impl ResourceSpecsLocked {
 
     /// Get all cordoned nodes.
     pub(crate) fn cordoned_nodes(&self) -> Vec<NodeSpec> {
-        self.read()
-            .nodes
-            .to_vec()
+        self.nodes_rsc()
             .into_iter()
             .filter_map(|node_spec| {
-                if node_spec.lock().cordoned() {
-                    Some(node_spec.lock().clone())
-                } else {
-                    None
-                }
+                let spec = node_spec.lock();
+                spec.cordoned().then(|| spec.clone())
             })
             .collect()
     }
 
     /// Remove the Node `id` from the spec list.
     pub(crate) fn remove_node(&self, id: &NodeId) {
-        let mut specs = self.write();
-        specs.nodes.remove(id);
+        self.write().nodes.remove(id);
     }
 
     /// On replica creation, update the node's replica count.
@@ -246,10 +353,54 @@ impl ResourceSpecsLocked {
     }
 }
 
+impl OperationGuardArc<NodeSpec> {
+    pub(super) async fn persist_node(
+        &self,
+        registry: &Registry,
+        next: NodeSpec,
+        revision: i64,
+    ) -> Result<(), SvcError> {
+        let recovering_create = {
+            let mut current = self.lock();
+            let recovering_create = current.store_pending() && current.mod_revision().is_none();
+            current.mark_store_pending();
+            recovering_create
+        };
+        let committed = registry.store_obj_cas(&next, revision).await?;
+        if recovering_create {
+            registry
+                .specs()
+                .write()
+                .nodes
+                .insert_registered(next, committed);
+        } else {
+            self.commit_node(next, committed);
+        }
+        Ok(())
+    }
+
+    fn commit_node(&self, mut next: NodeSpec, revision: i64) {
+        // Counts and the drain timestamp live only in memory and can change during the RPC.
+        let mut current = self.lock();
+        next.copy_runtime_from(&current);
+        *current = next;
+        current.confirm_store(revision);
+    }
+
+    pub(super) fn confirmed_revision(&self) -> Result<i64, SvcError> {
+        self.lock()
+            .mod_revision()
+            .ok_or_else(|| SvcError::Conflict {
+                kind: ResourceKind::Node,
+                id: self.as_ref().id().to_string(),
+            })
+    }
+}
+
 impl ResourceSpecs {
     /// Check if the given node has the given fix.
     pub(crate) fn node_has_fix(&self, node_id: &NodeId, fix: &NodeBugFix) -> Result<(), SvcError> {
-        if let Some(node) = self.nodes.get(node_id) {
+        if let Some(node) = self.nodes.get_registered(node_id) {
             if !node.lock().has_fix(fix) {
                 return Err(SvcError::UpgradeRequiredToRebuild {});
             }
