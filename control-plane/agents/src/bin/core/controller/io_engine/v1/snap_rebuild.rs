@@ -96,6 +96,7 @@ mod test {
 
     #[tokio::test]
     async fn snapshot_rebuild() {
+        let _serial = crate::TEST_CLUSTER.lock().await;
         let cluster = ClusterBuilder::builder()
             .with_rest(true)
             .with_io_engines(1)
