@@ -2718,6 +2718,8 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "http 1.5.0",
+ "http-body-util",
  "humantime",
  "k8s-openapi",
  "kube",
@@ -2730,6 +2732,7 @@ dependencies = [
  "strum",
  "strum_macros",
  "tokio",
+ "tower",
  "tracing",
  "utils",
 ]
