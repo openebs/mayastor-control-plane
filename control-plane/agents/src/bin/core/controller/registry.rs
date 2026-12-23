@@ -551,7 +551,7 @@ impl Registry {
         &self,
         object: &O,
         expected_mod_rev: i64,
-    ) -> Result<(), SvcError> {
+    ) -> Result<i64, SvcError> {
         let store = self.store.clone();
         match tokio::time::timeout(self.store_timeout, async move {
             let mut store = store.lock().await;

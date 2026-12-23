@@ -165,11 +165,13 @@ async fn test_obj_cas(endpoint: &str, unleased: &mut Etcd) {
         msg: String::new(),
     };
     let key = object.key();
-    unleased.put_obj_cas(&object, 0).await.unwrap();
+    let created = unleased.put_obj_cas(&object, 0).await.unwrap();
     let (_, first_rev) = unleased.get_obj::<TestStruct>(&key).await.unwrap();
+    assert_eq!(created, first_rev);
     object.value = 2;
-    leased.put_obj_cas(&object, first_rev).await.unwrap();
+    let updated = leased.put_obj_cas(&object, first_rev).await.unwrap();
     let (committed, current_rev) = unleased.get_obj::<TestStruct>(&key).await.unwrap();
+    assert_eq!(updated, current_rev);
     assert_eq!(committed, object);
 
     object.value = 3;
@@ -181,7 +183,17 @@ async fn test_obj_cas(endpoint: &str, unleased: &mut Etcd) {
         assert!(err.to_string().contains(&conflict), "{err}");
     }
     let mut stale = leased.clone();
+    let err = leased
+        .delete_kv_cas(&key.key(), first_rev)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Delete { .. }), "{err}");
     leased.revoke().await.unwrap();
+    let err = stale
+        .delete_kv_cas(&key.key(), current_rev)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::FailedLock { .. }), "{err}");
     let err = stale.put_obj_cas(&object, current_rev).await.unwrap_err();
     assert!(matches!(err, Error::FailedLock { .. }), "{err}");
     assert!(err.to_string().contains(&key.key()), "{err}");
@@ -191,6 +203,19 @@ async fn test_obj_cas(endpoint: &str, unleased: &mut Etcd) {
         unleased.get_obj::<TestStruct>(&key).await.unwrap(),
         (committed, current_rev)
     );
+
+    unleased
+        .delete_kv_cas(&key.key(), current_rev)
+        .await
+        .unwrap();
+    unleased
+        .delete_kv_cas(&key.key(), current_rev)
+        .await
+        .unwrap();
+    assert!(matches!(
+        unleased.get_obj::<TestStruct>(&key).await,
+        Err(Error::MissingEntry { .. })
+    ));
 
     object.name.push_str("-new");
     let err = stale.put_obj_cas(&object, 0).await.unwrap_err();

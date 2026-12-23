@@ -34,14 +34,41 @@ pub trait StoreKv: Sync + Send + Clone {
         key_prefix: &str,
         limit: i64,
         range_end: &str,
-    ) -> Result<Vec<(String, Value)>, Error>;
+    ) -> Result<Vec<(String, Value)>, Error> {
+        Ok(self
+            .get_values_paged_with_revisions(key_prefix, limit, range_end)
+            .await?
+            .into_iter()
+            .map(|(key, value, _)| (key, value))
+            .collect())
+    }
+    /// Read a page with the modification revision of each key.
+    async fn get_values_paged_with_revisions(
+        &mut self,
+        key_prefix: &str,
+        limit: i64,
+        range_end: &str,
+    ) -> Result<Vec<(String, Value, i64)>, Error>;
     /// Returns a vector of tuples. Each tuple represents a key-value pair. It paginates through all
     /// the values for the prefix with limit.
     async fn get_values_paged_all(
         &mut self,
         key_prefix: &str,
         limit: i64,
-    ) -> Result<Vec<(String, Value)>, Error>;
+    ) -> Result<Vec<(String, Value)>, Error> {
+        Ok(self
+            .get_values_paged_all_with_revisions(key_prefix, limit)
+            .await?
+            .into_iter()
+            .map(|(key, value, _)| (key, value))
+            .collect())
+    }
+    /// Read all pages, retaining the revision that belongs to each value.
+    async fn get_values_paged_all_with_revisions(
+        &mut self,
+        key_prefix: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, Value, i64)>, Error>;
     /// Deletes all key values from a given prefix.
     async fn delete_values_prefix(&mut self, key_prefix: &str) -> Result<(), Error>;
     /// Get a StoreKv watcher.
@@ -60,13 +87,12 @@ pub trait StoreKv: Sync + Send + Clone {
 pub trait StoreObj: Sync + Send + Clone {
     /// Puts the given `O` object into the store.
     async fn put_obj<O: StorableObject>(&mut self, object: &O) -> Result<(), Error>;
-    /// Puts the given `O` object into the store as a compare and swap
-    /// transaction against expected value.
+    /// Compare and swap the object, returning the committed modification revision.
     async fn put_obj_cas<O: StorableObject>(
         &mut self,
         object: &O,
         expected_mod_rev: i64,
-    ) -> Result<(), Error>;
+    ) -> Result<i64, Error>;
     /// Gets the object `O` through its `O::Key`.
     async fn get_obj<O: StorableObject>(&mut self, _key: &O::Key) -> Result<(O, i64), Error>;
     /// Watches for changes under the given `K` object key entry.
