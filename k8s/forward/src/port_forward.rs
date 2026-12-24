@@ -238,10 +238,7 @@ impl<'a> TargetPodFinder<'a> {
                 let ports = svc.ports.unwrap_or_default();
                 let port = ports
                     .into_iter()
-                    .find(|p| {
-                        p.name.as_ref() == target.port.name()
-                            || Some(p.port) == target.port.number()
-                    })
+                    .find(|p| target.port.matches(p))
                     .context("No port found in pod")?;
 
                 let pod_target = target.find(pod, port.target_port.map(|p| p.into()))?;
