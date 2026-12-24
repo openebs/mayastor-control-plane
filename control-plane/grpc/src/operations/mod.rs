@@ -31,6 +31,9 @@ pub mod jsongrpc;
 /// Module for all corresponding client, server, traits for the dr agent transport.
 pub mod dr;
 
+/// Module for the client, server and trait of the dr mover transport.
+pub mod dr_mover;
+
 /// Module for all corresponding client, server, traits for watch transport.
 pub mod watch;
 
