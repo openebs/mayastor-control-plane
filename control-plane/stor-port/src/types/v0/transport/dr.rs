@@ -31,12 +31,22 @@ pub enum DrTransport {
 /// Keys for a store, carried by the pair.
 ///
 /// Both or neither: half a credential cannot sign anything.
-#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Eq, PartialEq)]
 pub struct DrS3Keys {
     /// Access key id.
     pub access_key: String,
-    /// Secret access key.
+    /// Secret access key. Never printed: see this type's [`std::fmt::Debug`].
     pub secret_key: String,
+}
+
+impl std::fmt::Debug for DrS3Keys {
+    /// The secret as redacted, as the rest model prints it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrS3Keys")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &format_args!("<redacted>"))
+            .finish()
+    }
 }
 
 /// Where the agent gets the credentials for a store.

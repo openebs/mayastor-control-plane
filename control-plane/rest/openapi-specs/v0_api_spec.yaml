@@ -3177,6 +3177,8 @@ components:
             Secret access key. Empty in a response unless `show_secrets` asked for it; a
             put carrying an empty one is refused.
           type: string
+          format: password
+      x-redact-dbg: true
       required:
         - accessKey
         - secretKey
