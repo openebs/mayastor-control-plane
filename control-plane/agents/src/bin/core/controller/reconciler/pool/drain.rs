@@ -283,6 +283,19 @@ pub(crate) async fn handle_partially_drained(context: &PollContext) {
                         )
                         .await
                 }
+                if pool_guard
+                    .as_ref()
+                    .effective_cordon()
+                    .is_some_and(|c| !c.import)
+                {
+                    pool_guard
+                        .update_drain_phase(
+                            context.registry(),
+                            DrainPhase::PartiallyDrained,
+                            Some(PhaseReason::OfflinePool),
+                        )
+                        .await
+                }
             }
             PhaseReason::SingleReplicaEviction => {
                 if !pool_guard.as_ref().is_drain_unsafe() {

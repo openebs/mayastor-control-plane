@@ -76,13 +76,16 @@ pub(crate) async fn check_move_participants(
             .pool(&drain_cfg.pool)
             .is_ok_and(|pool| pool.is_drain_cancelled());
         if pool_cancelled || drain_cfg.drain_cancelled() {
-            let has_replica_count = context.specs().volume_replicas(volume.uuid()).len()
-                <= volume.as_ref().num_replicas as usize;
-            if drain_cfg.spare_not_placed() || has_replica_count {
+            // The replica may have already been removed by the unwind, without the move being
+            // cleared, eg: the core agent crashed in between. There's no extra replica left to
+            // remove, so only the move itself has to be removed.
+            let over_replicated = context.specs().volume_replicas(volume.uuid()).len()
+                > volume.as_ref().num_replicas as usize;
+            if drain_cfg.spare_not_placed() || !over_replicated {
                 volume.info_span(|| {
                     info!(
                         pool.id = %drain_cfg.pool,
-                        "Drain cancelled, spare not placed or volume has its replica count, removing the replica move"
+                        "Drain cancelled, no extra replica to unwind, removing the replica move"
                     )
                 });
                 remove_replica_move(context, drain_cfg, volume, pool).await;
