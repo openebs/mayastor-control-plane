@@ -85,9 +85,13 @@ pub const LOKI_LABEL: &str = "app=loki";
 pub const LOKI_PORT: &str = "http-metrics";
 
 /// The service label for the NATS service.
-pub const NATS_LABEL: &str = "app.kubernetes.io/name=nats";
-/// The client port name for the NATS service.
+/// The label value is "nats-server" with the NATS chart 2.x (deployed with `nameOverride: nats-server`), and "nats"
+/// with the NATS chart 0.x, so both are matched.
+pub const NATS_LABEL: &str = "app.kubernetes.io/name in (nats-server,nats)";
+/// The client port name for the NATS service (NATS chart 0.x).
 pub const NATS_PORT: &str = "client";
+/// The client port name for the NATS service (NATS chart 2.x).
+pub const NATS_PORT_V2: &str = "nats";
 
 /// The default value to be assigned as GRPC server addr if not overridden.
 /// A single port serves both TLS and plaintext connections, chosen per connection by sniffing the
