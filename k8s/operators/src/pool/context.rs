@@ -1278,7 +1278,7 @@ impl ResourceContext {
         }
 
         if let Some(status) = &self.status {
-            let mut new_status = DiskPoolStatus::from(pool);
+            let mut new_status = DiskPoolStatus::from(pool).with_conditions(self);
             if self.metadata.deletion_timestamp.is_some() {
                 new_status.cr_state = CrPoolState::Terminating;
             }
@@ -1520,5 +1520,141 @@ mod tests {
 
         // Invalid value is an error.
         assert!(parse_delete_opts_value("purge=yes").is_err());
+    }
+
+    /// Regression test: a DiskPool in cr_state Created whose PoolReady condition is False
+    /// (left over from a node outage) must get PoolReady=True once the control plane
+    /// reports the pool Online again.
+    #[tokio::test]
+    async fn pool_check_sets_pool_ready_when_pool_is_online_again() {
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Fake REST API: every GET answers with the same Online pool.
+        let pool_json = serde_json::json!({
+            "id": "pool-1",
+            "spec": { "disks": ["/dev/sdb"], "id": "pool-1", "node": "node-1", "status": "Created" },
+            "state": {
+                "capacity": 1073741824u64, "disks": ["/dev/sdb"], "id": "pool-1", "node": "node-1",
+                "status": "Online", "used": 0, "encrypted": false
+            }
+        })
+        .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = pool_json.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // The DiskPool as stored in the API server after the outage.
+        let stored = serde_json::json!({
+            "apiVersion": "openebs.io/v1beta3",
+            "kind": "DiskPool",
+            "metadata": { "name": "pool-1", "namespace": "ns", "generation": 1, "resourceVersion": "1" },
+            "spec": { "node": "node-1", "disks": ["/dev/sdb"] },
+            "status": {
+                "cr_state": "Created",
+                "pool_status": "Online",
+                "capacity": 1073741824u64, "used": 0, "available": 1073741824u64,
+                "status": "Online",
+                "conditions": [{
+                    "type": "PoolReady", "status": "False", "reason": "Unknown", "message": "",
+                    "lastTransitionTime": "2026-01-01T00:00:00Z", "observedGeneration": 1
+                }]
+            }
+        });
+
+        // Fake kube API server: applies each status merge patch to the stored object.
+        let object = Arc::new(StdMutex::new(stored.clone()));
+        let object_svc = object.clone();
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let object = object_svc.clone();
+            async move {
+                use http_body_util::BodyExt;
+                let method = req.method().clone();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                if method == http::Method::PATCH {
+                    let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    merge_patch(&mut object.lock().unwrap(), &patch);
+                }
+                let out = serde_json::to_vec(&*object.lock().unwrap()).unwrap();
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(out))
+                        .unwrap(),
+                )
+            }
+        });
+        let k8s = Client::new(service, "ns");
+
+        let cfg = clients::tower::Configuration::builder()
+            .with_timeout(Duration::from_secs(5))
+            .build_url(clients::tower::Url::parse(&rest_url).unwrap())
+            .unwrap();
+        let ctx = Arc::new(OperatorContext::new(
+            k8s,
+            tokio::sync::RwLock::new(HashMap::new()),
+            clients::tower::ApiClient::new(cfg),
+            30,
+        ));
+        let dsp: DiskPool = serde_json::from_value(stored).unwrap();
+        let resource = ResourceContext {
+            inner: Arc::new(dsp),
+            num_retries: 0,
+            ctx,
+            event_info: Default::default(),
+        };
+
+        resource.pool_check().await.unwrap();
+
+        let after = object.lock().unwrap().clone();
+        assert_eq!(after["status"]["pool_status"], "Online");
+        let ready = after["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "PoolReady")
+            .unwrap();
+        assert_eq!(
+            ready["status"], "True",
+            "PoolReady after pool_check: {ready}"
+        );
+    }
+
+    /// JSON merge patch (RFC 7386), as the API server applies a Patch::Merge.
+    fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+        let Some(patch) = patch.as_object() else {
+            *target = patch.clone();
+            return;
+        };
+        if !target.is_object() {
+            *target = serde_json::json!({});
+        }
+        let map = target.as_object_mut().unwrap();
+        for (key, value) in patch {
+            if value.is_null() {
+                map.remove(key);
+            } else {
+                merge_patch(
+                    map.entry(key.clone()).or_insert(serde_json::Value::Null),
+                    value,
+                );
+            }
+        }
     }
 }
