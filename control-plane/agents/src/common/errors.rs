@@ -172,6 +172,16 @@ pub enum SvcError {
         operation: String,
         reason: String,
     },
+    /// No dr mover is registered on a node: none has yet, or the one there deregistered or
+    /// stopped renewing.
+    #[snafu(display("No dr mover is registered on node '{node}'"))]
+    DrMoverNotRegistered { node: NodeId },
+    /// A dr mover this agent cannot authenticate, so must not hand a job to: the job carries
+    /// the store's keys.
+    #[snafu(display(
+        "Cannot authenticate the dr mover on node '{node}': agent-dr has no gRPC TLS CA to verify it with"
+    ))]
+    DrMoverUnauthenticated { node: NodeId },
     /// A dr operation that cannot go ahead without `force`, ever: what it would lose has
     /// to be accepted by whoever asked. The only failed precondition a dr operation
     /// answers with, since csi-addons retries one with `force` of its own accord.
@@ -591,6 +601,8 @@ impl SvcError {
             Self::DrVolumeNotFound { .. } => tonic::Code::NotFound,
             Self::DrPointNotFound { .. } => tonic::Code::NotFound,
             Self::DrNotReady { .. } => tonic::Code::Unavailable,
+            Self::DrMoverNotRegistered { .. } => tonic::Code::Unavailable,
+            Self::DrMoverUnauthenticated { .. } => tonic::Code::Unauthenticated,
             Self::DrForceRequired { .. } => tonic::Code::FailedPrecondition,
             Self::DrUnimplemented { .. } => tonic::Code::Unimplemented,
             Self::InvalidDrVolume { .. } => tonic::Code::InvalidArgument,
@@ -961,6 +973,18 @@ impl From<SvcError> for ReplyError {
             SvcError::DrNotReady { .. } => ReplyError {
                 kind: ReplyErrorKind::Unavailable,
                 resource: ResourceKind::DrVolume,
+                source,
+                extra,
+            },
+            SvcError::DrMoverNotRegistered { .. } => ReplyError {
+                kind: ReplyErrorKind::Unavailable,
+                resource: ResourceKind::Node,
+                source,
+                extra,
+            },
+            SvcError::DrMoverUnauthenticated { .. } => ReplyError {
+                kind: ReplyErrorKind::Unauthenticated,
+                resource: ResourceKind::Node,
                 source,
                 extra,
             },

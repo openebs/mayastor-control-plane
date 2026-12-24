@@ -1,6 +1,7 @@
 syntax = "proto3";
 
 import "v1/misc/common.proto";
+import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 
 package v1.dr_mover;
@@ -44,6 +45,79 @@ service DrMover {
   rpc ListJobs (ListJobsRequest) returns (ListJobsReply) {}
   // Stop a running job. Its parts stay, for a later start to resume from.
   rpc CancelJob (JobId) returns (JobReply) {}
+}
+
+// Where the movers are, served by agent-dr.
+//
+// A mover registers when it starts, registers again before its registration lapses, and
+// deregisters when it stops. agent-dr keeps registrations in memory only: a restarted agent-dr
+// relearns every mover within one renewal, and forgets one that stops renewing - gone with its
+// node, or crashed - so its jobs fail at once rather than on a connection timeout.
+service DrMoverRegistry {
+  // Register a mover, or renew its registration.
+  rpc RegisterMover (RegisterMoverRequest) returns (RegisterMoverReply) {}
+  // Forget the mover on a node.
+  rpc DeregisterMover (DeregisterMoverRequest) returns (DeregisterMoverReply) {}
+  // The mover registered on a node.
+  rpc GetMover (GetMoverRequest) returns (GetMoverReply) {}
+}
+
+// A mover, as it registered.
+message Mover {
+  // The node the mover is on: the id its io-engine registers with.
+  string node = 1;
+  // The address and port agent-dr reaches the mover at.
+  string endpoint = 2;
+}
+
+// Register a mover.
+message RegisterMoverRequest {
+  // The mover, and where it serves.
+  Mover mover = 1;
+}
+
+// What agent-dr asks of a mover it registered.
+message Registered {
+  // How soon to register again. A mover not heard from for a few of these is forgotten.
+  google.protobuf.Duration renew = 1;
+}
+
+// The reply to a registration.
+message RegisterMoverReply {
+  oneof reply {
+    // The mover is registered.
+    Registered registered = 1;
+    // Why it is not.
+    common.ReplyError error = 2;
+  }
+}
+
+// Forget the mover on a node.
+message DeregisterMoverRequest {
+  // The node the mover is on.
+  string node = 1;
+}
+
+// The reply to a deregistration.
+message DeregisterMoverReply {
+  // Why the mover is not forgotten, when it is not.
+  optional common.ReplyError error = 1;
+}
+
+// Ask for the mover on a node.
+message GetMoverRequest {
+  // The node the mover is on.
+  string node = 1;
+}
+
+// The mover registered on a node.
+message GetMoverReply {
+  oneof reply {
+    // The mover, as it registered.
+    Mover mover = 1;
+    // Why there is none.
+    common.ReplyError error = 2;
+  }
 }
 
 // The keys to sign requests to the store with.

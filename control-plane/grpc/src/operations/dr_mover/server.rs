@@ -1,13 +1,15 @@
 use crate::{
     dr_mover::{
-        dr_mover_server, job_reply, list_jobs_reply, DownloadRequest, Job, JobId, JobReply, Jobs,
-        ListJobsReply, ListJobsRequest, UploadRequest,
+        dr_mover_registry_server, dr_mover_server, get_mover_reply, job_reply, list_jobs_reply,
+        register_mover_reply, DeregisterMoverReply, DeregisterMoverRequest, DownloadRequest,
+        GetMoverReply, GetMoverRequest, Job, JobId, JobReply, Jobs, ListJobsReply, ListJobsRequest,
+        RegisterMoverReply, RegisterMoverRequest, Registered, UploadRequest,
     },
-    operations::dr_mover::traits::MoverOperations,
+    operations::dr_mover::traits::{node, MoverEndpoint, MoverOperations, MoverRegistryOperations},
 };
 use futures::{stream, StreamExt};
 use std::{pin::Pin, sync::Arc};
-use stor_port::transport_api::ReplyError;
+use stor_port::transport_api::{ReplyError, ResourceKind};
 use tonic::{Request, Response, Status};
 
 /// The server a mover answers about its jobs from.
@@ -86,5 +88,78 @@ impl dr_mover_server::DrMover for MoverServer {
     async fn cancel_job(&self, request: Request<JobId>) -> Result<Response<JobReply>, Status> {
         let result = self.service.cancel_job(request.into_inner()).await;
         Ok(Response::new(job_reply(result)))
+    }
+}
+
+/// The server agent-dr keeps the movers' registrations from.
+#[derive(Clone)]
+pub struct MoverRegistryServer {
+    /// What keeps the registrations.
+    service: Arc<dyn MoverRegistryOperations>,
+}
+
+impl MoverRegistryServer {
+    /// A server for the registrations `service` keeps.
+    pub fn new(service: Arc<dyn MoverRegistryOperations>) -> Self {
+        Self { service }
+    }
+    /// The server as the grpc service it is served as.
+    pub fn into_grpc_server(self) -> dr_mover_registry_server::DrMoverRegistryServer<Self> {
+        dr_mover_registry_server::DrMoverRegistryServer::new(self)
+    }
+}
+
+#[tonic::async_trait]
+impl dr_mover_registry_server::DrMoverRegistry for MoverRegistryServer {
+    async fn register_mover(
+        &self,
+        request: Request<RegisterMoverRequest>,
+    ) -> Result<Response<RegisterMoverReply>, Status> {
+        let mover = request
+            .into_inner()
+            .mover
+            .ok_or_else(|| ReplyError::missing_argument(ResourceKind::Node, "mover"))
+            .and_then(MoverEndpoint::try_from);
+        let renew = match mover {
+            Ok(mover) => self.service.register(&mover, None).await,
+            Err(error) => Err(error),
+        };
+        let renew = renew.and_then(|renew| {
+            prost_types::Duration::try_from(renew)
+                .map_err(|error| ReplyError::invalid_argument(ResourceKind::Node, "renew", error))
+        });
+        let reply = match renew {
+            Ok(renew) => register_mover_reply::Reply::Registered(Registered { renew: Some(renew) }),
+            Err(error) => register_mover_reply::Reply::Error(error.into()),
+        };
+        Ok(Response::new(RegisterMoverReply { reply: Some(reply) }))
+    }
+
+    async fn deregister_mover(
+        &self,
+        request: Request<DeregisterMoverRequest>,
+    ) -> Result<Response<DeregisterMoverReply>, Status> {
+        let result = match node(request.into_inner().node) {
+            Ok(node) => self.service.deregister(&node, None).await,
+            Err(error) => Err(error),
+        };
+        Ok(Response::new(DeregisterMoverReply {
+            error: result.err().map(Into::into),
+        }))
+    }
+
+    async fn get_mover(
+        &self,
+        request: Request<GetMoverRequest>,
+    ) -> Result<Response<GetMoverReply>, Status> {
+        let result = match node(request.into_inner().node) {
+            Ok(node) => self.service.get(&node, None).await,
+            Err(error) => Err(error),
+        };
+        let reply = match result {
+            Ok(mover) => get_mover_reply::Reply::Mover((&mover).into()),
+            Err(error) => get_mover_reply::Reply::Error(error.into()),
+        };
+        Ok(Response::new(GetMoverReply { reply: Some(reply) }))
     }
 }
