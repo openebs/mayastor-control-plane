@@ -98,6 +98,10 @@ impl<T: Clone + ResourceUid> ResourceUid for Resource<T> {
 #[derive(Debug)]
 struct ResourceData<T> {
     value: T,
+    /// Revision of the persisted snapshot for resources using optimistic concurrency.
+    mod_revision: Option<i64>,
+    /// A registration write was started but has not yet been confirmed.
+    store_pending: bool,
     sequence: OperationSequence,
     waiters: std::collections::VecDeque<tokio::sync::oneshot::Sender<()>>,
 }
@@ -105,6 +109,8 @@ impl<T> ResourceData<T> {
     fn new(value: T) -> Self {
         Self {
             value,
+            mod_revision: None,
+            store_pending: false,
             sequence: OperationSequence::default(),
             waiters: std::collections::VecDeque::new(),
         }
@@ -137,6 +143,24 @@ impl<T: Clone> From<T> for ResourceMutex<T> {
 /// not exposed here; they're driven through `OperationSequencer`/`try_guard*`.
 pub(crate) struct ResourceGuard<'a, T> {
     inner: MutexGuard<'a, ResourceData<T>>,
+}
+impl<T> ResourceGuard<'_, T> {
+    pub(crate) fn mod_revision(&self) -> Option<i64> {
+        self.inner.mod_revision
+    }
+
+    pub(crate) fn confirm_store(&mut self, revision: i64) {
+        self.inner.mod_revision = Some(revision);
+        self.inner.store_pending = false;
+    }
+
+    pub(crate) fn store_pending(&self) -> bool {
+        self.inner.store_pending
+    }
+
+    pub(crate) fn mark_store_pending(&mut self) {
+        self.inner.store_pending = true;
+    }
 }
 impl<T> Deref for ResourceGuard<'_, T> {
     type Target = T;

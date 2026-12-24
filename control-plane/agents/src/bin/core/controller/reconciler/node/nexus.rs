@@ -47,8 +47,10 @@ impl TaskPoller for NodeNexusReconciler {
         let mut results = Vec::with_capacity(nodes.len());
 
         for node in nodes {
-            let mut node_spec = context.registry().specs().guarded_node(node.id()).await?;
-            results.push(check_and_drain_node(context, &mut node_spec).await);
+            results.push(match context.registry().guarded_node(node.id()).await {
+                Ok(mut guard) => check_and_drain_node(context, &mut guard).await,
+                Err(error) => Err(error),
+            });
         }
         Self::squash_results(results)
     }
@@ -359,4 +361,43 @@ fn select_drain_1r_target(
         // Since we're moving the target, move it to the replica node!
         Some(Some(replica_node))
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn missing_registration_does_not_block_other_nodes_from_draining() {
+    use crate::registration::{io_engine, start_etcd};
+    use stor_port::{
+        pstor::{ObjectKey, StorableObject, StoreKv},
+        types::v0::transport::Deregister,
+    };
+
+    let (_cluster, registry, mut observer) = start_etcd().await;
+    let specs = registry.specs();
+    let first = io_engine();
+    let mut second = io_engine();
+    second.id = "io-engine-2".into();
+    specs.register_node(&registry, &first).await.unwrap();
+    specs.register_node(&registry, &second).await.unwrap();
+    registry
+        .guarded_node(&second.id)
+        .await
+        .unwrap()
+        .drain(&registry, "maintenance".into())
+        .await
+        .unwrap();
+
+    // A concurrent delete makes shutdown fail and leaves the first node pending recovery.
+    let key = specs.node(&first.id).unwrap().key().key();
+    observer.delete_kv(&key).await.unwrap();
+    let shutdown = Deregister {
+        id: first.id.clone(),
+    };
+    assert!(specs.deregister_node(&registry, &shutdown).await.is_err());
+
+    let context = PollContext::from(&PollEvent::TimedRun, &registry);
+    let result = NodeNexusReconciler::new().poll(&context).await;
+    assert!(matches!(result, Err(SvcError::NodeNotFound { node_id }) if node_id == first.id));
+    assert!(specs.node(&first.id).is_err());
+    assert!(specs.node(&second.id).unwrap().is_drained());
 }

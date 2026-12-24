@@ -94,6 +94,62 @@ impl Etcd {
         }
         Ok(())
     }
+
+    /// Read the object and its modification and creation revisions from the same snapshot.
+    pub async fn get_obj_with_revisions<O: StorableObject>(
+        &mut self,
+        key: &O::Key,
+    ) -> Result<(O, i64, i64), Error> {
+        let resp = self
+            .client
+            .get(key.key(), None)
+            .await
+            .context(Get { key: key.key() })?;
+        match resp.kvs().first() {
+            Some(kv) => Ok((
+                serde_json::from_slice(kv.value()).context(DeserialiseValue {
+                    value: kv.value_str().context(ValueString {})?,
+                })?,
+                kv.mod_revision(),
+                kv.create_revision(),
+            )),
+            None => Err(Error::MissingEntry { key: key.key() }),
+        }
+    }
+
+    fn revision_checks(&self, key: &str, revision: i64) -> Result<Vec<Compare>, Error> {
+        let mut checks = vec![Compare::mod_revision(key, CompareOp::Equal, revision)];
+        if let Some((lease_id, lock_key)) = self.lease_lock()? {
+            checks.push(Compare::lease(lock_key, CompareOp::Equal, lease_id));
+        }
+        Ok(checks)
+    }
+
+    /// Delete only the version that was read, while we still own the lease.
+    pub async fn delete_kv_cas(&mut self, key: &str, revision: i64) -> Result<(), Error> {
+        let txn = Txn::new()
+            .when(self.revision_checks(key, revision)?)
+            .and_then([TxnOp::delete(key, None)])
+            .or_else([TxnOp::get(key, None)]);
+        let resp = self.client.txn(txn).await.context(Delete { key })?;
+        if resp.succeeded() {
+            return Ok(());
+        }
+        if let Some(TxnOpResponse::Get(get)) = resp.op_responses().first() {
+            let Some(current) = get.kvs().first() else {
+                return Ok(());
+            };
+            if current.mod_revision() == revision {
+                return Err(Error::FailedLock {
+                    reason: format!("Ownership lease check failed for object '{key}'"),
+                });
+            }
+        }
+        Err(Error::Delete {
+            key: key.to_string(),
+            source: std::io::Error::other(format!("Stale revision {revision}")).into(),
+        })
+    }
 }
 
 #[async_trait]
@@ -225,13 +281,12 @@ impl StoreKv for Etcd {
         Ok(result)
     }
 
-    /// Returns a vector of tuples. Each tuple represents a key-value pair.
-    async fn get_values_paged(
+    async fn get_values_paged_with_revisions(
         &mut self,
         key_prefix: &str,
         limit: i64,
         range_end: &str,
-    ) -> Result<Vec<(String, Value)>, Error> {
+    ) -> Result<Vec<(String, Value, i64)>, Error> {
         if limit <= 2 {
             return Err(Error::PagedMinimum);
         }
@@ -263,19 +318,18 @@ impl StoreKv for Etcd {
                     // unwrap_or_default is used since when using to dump data, the lease entry
                     // does not have a value, which can cause panic
                     serde_json::from_slice(kv.value()).unwrap_or_default(),
+                    kv.mod_revision(),
                 )
             })
             .collect();
         Ok(result)
     }
 
-    /// Returns a vector of tuples. Each tuple represents a key-value pair. It paginates through all
-    /// the values for the prefix with limit.
-    async fn get_values_paged_all(
+    async fn get_values_paged_all_with_revisions(
         &mut self,
         key_prefix: &str,
         limit: i64,
-    ) -> Result<Vec<(String, Value)>, Error> {
+    ) -> Result<Vec<(String, Value, i64)>, Error> {
         let range_end = get_prefix_range_end(key_prefix).map_err(|_| Error::RangeEnd {
             start_key: key_prefix.to_string(),
         })?;
@@ -286,14 +340,16 @@ impl StoreKv for Etcd {
         let mut last = Some(key_prefix.to_string());
 
         while let Some(prefix) = &last {
-            values = self.get_values_paged(prefix, limit, &range_end).await?;
+            values = self
+                .get_values_paged_with_revisions(prefix, limit, &range_end)
+                .await?;
 
             if !first && !values.is_empty() {
                 values.remove(0);
             }
             first = false;
 
-            last = values.last().map(|(key, _)| key.to_string());
+            last = values.last().map(|(key, _, _)| key.to_string());
 
             all_values.extend(values);
         }
@@ -377,17 +433,10 @@ impl StoreObj for Etcd {
         &mut self,
         object: &O,
         expected_mod_rev: i64,
-    ) -> Result<(), Error> {
+    ) -> Result<i64, Error> {
         let key = object.key().key();
         let obj_value = serde_json::to_vec(object).context(SerialiseValue)?;
-        let mut compares = vec![Compare::mod_revision(
-            key.to_string(),
-            CompareOp::Equal,
-            expected_mod_rev,
-        )];
-        if let Some((lease_id, lock_key)) = self.lease_lock()? {
-            compares.push(Compare::lease(lock_key, CompareOp::Equal, lease_id));
-        }
+        let compares = self.revision_checks(&key, expected_mod_rev)?;
         let put = TxnOp::put(key.to_string(), obj_value, None);
         let get = TxnOp::get(key.to_string(), None);
         let resp = self
@@ -421,24 +470,19 @@ impl StoreObj for Etcd {
             });
         }
 
-        Ok(())
+        let Some(header) = resp.header() else {
+            return Err(Error::Put {
+                key,
+                value: serde_json::to_string(object).context(SerialiseValue)?,
+                source: std::io::Error::other("Missing CAS transaction header").into(),
+            });
+        };
+        Ok(header.revision())
     }
 
     async fn get_obj<O: StorableObject>(&mut self, key: &O::Key) -> Result<(O, i64), Error> {
-        let resp = self
-            .client
-            .get(key.key(), None)
-            .await
-            .context(Get { key: key.key() })?;
-        match resp.kvs().first() {
-            Some(kv) => Ok((
-                serde_json::from_slice(kv.value()).context(DeserialiseValue {
-                    value: kv.value_str().context(ValueString {})?,
-                })?,
-                kv.mod_revision(),
-            )),
-            None => Err(Error::MissingEntry { key: key.key() }),
-        }
+        let (object, revision, _) = self.get_obj_with_revisions::<O>(key).await?;
+        Ok((object, revision))
     }
 
     async fn watch_obj<K: ObjectKey>(

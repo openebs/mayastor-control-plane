@@ -59,7 +59,7 @@ impl pstor::StoreObj for PStorCache {
         &mut self,
         _object: &O,
         _expected_mod_rev: i64,
-    ) -> Result<(), Error> {
+    ) -> Result<i64, Error> {
         unimplemented!()
     }
 }

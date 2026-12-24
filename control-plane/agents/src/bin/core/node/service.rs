@@ -170,7 +170,7 @@ impl RegistrationOperations for Service {
     async fn register(&self, req: &dyn RegisterInfo) -> Result<(), ReplyError> {
         let register = req.try_into()?;
         let service = self.clone();
-        Context::spawn(async move { service.register(&register).await }).await?;
+        Context::spawn(async move { service.register(&register).await }).await??;
         Ok(())
     }
 
@@ -178,7 +178,7 @@ impl RegistrationOperations for Service {
     async fn deregister(&self, req: &dyn DeregisterInfo) -> Result<(), ReplyError> {
         let deregister = req.into();
         let service = self.clone();
-        Context::spawn(async move { service.deregister(&deregister).await }).await?;
+        Context::spawn(async move { service.deregister(&deregister).await }).await??;
         Ok(())
     }
 }
@@ -253,9 +253,10 @@ impl Service {
 
     /// Register a new node through the register information.
     #[tracing::instrument(level = "trace", skip(self), fields(node.id = %registration.id))]
-    pub(super) async fn register(&self, registration: &Register) {
-        self.registry.register_node_spec(registration).await;
+    pub(super) async fn register(&self, registration: &Register) -> Result<(), SvcError> {
+        self.registry.register_node_spec(registration).await?;
         self.register_state(registration, false).await;
+        Ok(())
     }
 
     /// Attempt to Register a new node state through the register information.
@@ -330,12 +331,10 @@ impl Service {
 
     /// Deregister a node through the deregister information.
     #[tracing::instrument(level = "debug", skip(self), fields(node.id = %node.id))]
-    pub(super) async fn deregister(&self, node: &Deregister) {
+    pub(super) async fn deregister(&self, node: &Deregister) -> Result<(), SvcError> {
         tracing::error!(node.id=%node.id, "Node is deregistering itself");
 
-        if let Err(error) = self.specs().deregister_node(&self.registry, node).await {
-            tracing::error!(node.id=%node.id, %error, "Failed to deregister node with pstor");
-        }
+        self.specs().deregister_node(&self.registry, node).await?;
 
         let nodes = self.registry.nodes().read().await.get(&node.id).cloned();
         if let Some(node) = nodes {
@@ -345,6 +344,7 @@ impl Service {
             // maybe nodes should also be registered/deregistered via REST?
             node.write().await.set_status(NodeStatus::Offline);
         }
+        Ok(())
     }
 
     /// Get nodes by filter.
@@ -414,7 +414,7 @@ impl Service {
 
     /// Cordon the specified node.
     async fn cordon(&self, id: NodeId, label: String) -> Result<Node, SvcError> {
-        let mut guarded_node = self.specs().guarded_node(&id).await?;
+        let mut guarded_node = self.registry.guarded_node(&id).await?;
 
         let spec = guarded_node.cordon(&self.registry, label).await?;
         let state = self.registry.node_state(&id).await.ok();
@@ -423,7 +423,7 @@ impl Service {
 
     /// Uncordon the specified node.
     async fn uncordon(&self, id: NodeId, label: String) -> Result<Node, SvcError> {
-        let mut guarded_node = self.specs().guarded_node(&id).await?;
+        let mut guarded_node = self.registry.guarded_node(&id).await?;
 
         let spec = guarded_node.uncordon(&self.registry, label).await?;
         let state = self.registry.node_state(&id).await.ok();
@@ -437,7 +437,7 @@ impl Service {
             return Err(SvcError::DrainNotAllowedWhenHAisDisabled {});
         }
 
-        let mut guarded_node = self.specs().guarded_node(&id).await?;
+        let mut guarded_node = self.registry.guarded_node(&id).await?;
 
         let spec = guarded_node.drain(&self.registry, label.clone()).await?;
         let state = self.registry.node_state(&id).await.ok();
@@ -454,7 +454,7 @@ impl Service {
         label: HashMap<String, String>,
         overwrite: bool,
     ) -> Result<Node, SvcError> {
-        let mut guarded_node = self.specs().guarded_node(&id).await?;
+        let mut guarded_node = self.registry.guarded_node(&id).await?;
         let spec = guarded_node.label(&self.registry, label, overwrite).await?;
         let state = self.registry.node_state(&id).await.ok();
         Ok(Node::new(id, Some(spec), state))
@@ -462,7 +462,7 @@ impl Service {
 
     /// Remove the specified label from  the specified node.
     async fn unlabel(&self, id: NodeId, label: String) -> Result<Node, SvcError> {
-        let mut guarded_node = self.specs().guarded_node(&id).await?;
+        let mut guarded_node = self.registry.guarded_node(&id).await?;
         let spec = guarded_node.unlabel(&self.registry, label).await?;
         let state = self.registry.node_state(&id).await.ok();
         Ok(Node::new(id, Some(spec), state))
@@ -479,7 +479,7 @@ impl Service {
     ) -> Result<NodeDeleteResult, SvcError> {
         let node_id = &request.id;
 
-        let mut node_guard = self.registry.specs().guarded_node(node_id).await?;
+        let mut node_guard = self.registry.guarded_node(node_id).await?;
         node_guard.destroy(&self.registry, request).await
     }
 }
