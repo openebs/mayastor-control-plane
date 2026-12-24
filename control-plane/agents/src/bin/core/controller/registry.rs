@@ -48,7 +48,7 @@ use stor_port::{
     },
     HostAccessControl,
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tracing::warn;
 
 /// Registry containing all io-engine instances (aka nodes).
@@ -81,7 +81,9 @@ pub(crate) struct RegistryInner<S: Store> {
     health: Option<VolumeHealthWatcher>,
     /// period to refresh the cache.
     cache_period: std::time::Duration,
-    store: Arc<Mutex<S>>,
+    /// Each RPC holds a shared slot while using a clone of the client.
+    /// Operations requiring exclusive access use the original client.
+    store: Arc<RwLock<S>>,
     /// store gRPC operation timeout.
     store_timeout: std::time::Duration,
     /// reconciliation period when no work is being done.
@@ -153,6 +155,7 @@ impl Registry {
         cache_period: std::time::Duration,
         store_url: String,
         store_timeout: std::time::Duration,
+        max_concurrent_store_ops: u32,
         store_lease_tll: std::time::Duration,
         reconcile_period: std::time::Duration,
         reconcile_idle_period: std::time::Duration,
@@ -214,7 +217,10 @@ impl Registry {
                     Some(VolumeHealthWatcher::new(&store))
                 },
                 cache_period,
-                store: Arc::new(Mutex::new(store.clone())),
+                store: Arc::new(RwLock::with_max_readers(
+                    store.clone(),
+                    max_concurrent_store_ops,
+                )),
                 store_timeout,
                 reconcile_period,
                 reconcile_idle_period,
@@ -286,15 +292,13 @@ impl Registry {
             }
             config.clone()
         };
-        let store = self.store.clone();
-        let mut store = store.lock().await;
+        let mut store = self.store.write().await;
         self.update_config(config, store.deref_mut()).await.is_err()
     }
 
     /// Probe all nodes and update the label version to the minimum version of all nodes.
     pub(crate) async fn update_label_version(&self) -> Result<(), SvcError> {
-        let store = self.store.clone();
-        let mut store = store.lock().await;
+        let mut store = self.store.write().await;
         self.update_label_version_(store.deref_mut()).await
     }
     async fn update_label_version_<S: Store>(&self, store: &mut S) -> Result<(), SvcError> {
@@ -526,121 +530,71 @@ impl Registry {
         self.encrypted_pools_soft_scheduling
     }
 
-    /// Serialized write to the persistent store.
-    pub(crate) async fn store_obj<O: StorableObject>(&self, object: &O) -> Result<(), SvcError> {
-        let store = self.store.clone();
-        match tokio::time::timeout(self.store_timeout, async move {
-            // todo: is it still necessary to sync updates to the store?
-            //  otherwise should make methods immutable
-            let mut store = store.lock().await;
-            Self::op_with_threshold(async move { store.put_obj(object).await }).await
-        })
-        .await
-        {
-            Ok(result) => result.map_err(Into::into),
-            Err(_) => Err(StoreError::Timeout {
-                operation: "Put".to_string(),
+    /// Include time waiting for a store slot in the operation timeout.
+    async fn store_op<T>(
+        &self,
+        operation: &str,
+        op: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, SvcError> {
+        tokio::time::timeout(self.store_timeout, op)
+            .await
+            .map_err(|_| StoreError::Timeout {
+                operation: operation.to_string(),
                 timeout: self.store_timeout,
-            }
-            .into()),
-        }
+            })?
+            .map_err(Into::into)
     }
 
-    /// Serialized write to the persistent store. Compare and Swap with expected value.
+    /// Write to the persistent store using one shared slot.
+    pub(crate) async fn store_obj<O: StorableObject>(&self, object: &O) -> Result<(), SvcError> {
+        self.store_op("Put", async {
+            let store = self.store.read().await;
+            Self::op_with_threshold(store.clone().put_obj(object)).await
+        })
+        .await
+    }
+
+    /// Write only if the stored revision matches.
     pub(crate) async fn store_obj_cas<O: StorableObject>(
         &self,
         object: &O,
         expected_mod_rev: i64,
     ) -> Result<(), SvcError> {
-        let store = self.store.clone();
-        match tokio::time::timeout(self.store_timeout, async move {
-            let mut store = store.lock().await;
-            Self::op_with_threshold(
-                async move { store.put_obj_cas(object, expected_mod_rev).await },
-            )
-            .await
+        self.store_op("Put_CAS", async {
+            let store = self.store.read().await;
+            Self::op_with_threshold(store.clone().put_obj_cas(object, expected_mod_rev)).await
         })
         .await
-        {
-            Ok(result) => result.map_err(Into::into),
-            Err(_) => Err(StoreError::Timeout {
-                operation: "Put_CAS".to_string(),
-                timeout: self.store_timeout,
-            }
-            .into()),
-        }
     }
 
-    /// Serialized read from the persistent store.
+    /// Read from the persistent store.
     pub(crate) async fn load_obj<O: StorableObject>(
         &self,
         key: &O::Key,
     ) -> Result<(O, i64), SvcError> {
-        let store = self.store.clone();
-        match tokio::time::timeout(self.store_timeout, async move {
-            let mut store = store.lock().await;
-            Self::op_with_threshold(async move { store.get_obj(key).await }).await
+        self.store_op("Get", async {
+            let store = self.store.read().await;
+            Self::op_with_threshold(store.clone().get_obj(key)).await
         })
         .await
-        {
-            Ok(obj) => Ok(obj?),
-            Err(_) => Err(StoreError::Timeout {
-                operation: "Get".to_string(),
-                timeout: self.store_timeout,
-            }
-            .into()),
-        }
     }
 
-    /// Serialized delete to the persistent store.
+    /// Delete from the persistent store.
     pub(crate) async fn delete_kv<K: StoreKey>(&self, key: &K) -> Result<(), SvcError> {
-        let store = self.store.clone();
-        match tokio::time::timeout(self.store_timeout, async move {
-            let mut store = store.lock().await;
-            Self::op_with_threshold(async move { store.delete_kv(key).await }).await
+        self.store_op("Delete", async {
+            let store = self.store.read().await;
+            Self::op_with_threshold(store.clone().delete_kv(key)).await
         })
         .await
-        {
-            Ok(result) => match result {
-                Ok(_) => Ok(()),
-                // already deleted, no problem
-                Err(StoreError::MissingEntry { .. }) => {
-                    tracing::warn!("Entry with key {} missing from store.", key.to_string());
-                    Ok(())
-                }
-                Err(error) => Err(SvcError::from(error)),
-            },
-            Err(_) => Err(SvcError::from(StoreError::Timeout {
-                operation: "Delete".to_string(),
-                timeout: self.store_timeout,
-            })),
-        }
     }
 
-    /// Serialized delete to the persistent store, with a prefix.
+    /// Delete all entries with the prefix while holding exclusive store access.
     pub(crate) async fn delete_kv_prefix<K: StoreKey>(&self, key: &K) -> Result<(), SvcError> {
-        let store = self.store.clone();
-        match tokio::time::timeout(self.store_timeout, async move {
-            let mut store = store.lock().await;
-            let key = key.to_string();
-            Self::op_with_threshold(async move { store.delete_values_prefix(&key).await }).await
+        self.store_op("Delete", async {
+            let mut store = self.store.write().await;
+            Self::op_with_threshold(store.delete_values_prefix(&key.to_string())).await
         })
         .await
-        {
-            Ok(result) => match result {
-                Ok(_) => Ok(()),
-                // already deleted, no problem
-                Err(StoreError::MissingEntry { .. }) => {
-                    tracing::warn!("Entry with key {} missing from store.", key.to_string());
-                    Ok(())
-                }
-                Err(error) => Err(SvcError::from(error)),
-            },
-            Err(_) => Err(SvcError::from(StoreError::Timeout {
-                operation: "Delete".to_string(),
-                timeout: self.store_timeout,
-            })),
-        }
     }
 
     async fn op_with_threshold<F, O>(future: F) -> O
@@ -658,15 +612,15 @@ impl Registry {
     }
 
     /// Get a reference to the persistent store
-    pub(crate) fn store(&self) -> &Arc<Mutex<Etcd>> {
+    pub(crate) fn store(&self) -> &Arc<RwLock<Etcd>> {
         &self.store
     }
 
     /// Check if the persistent store is currently online.
     pub(crate) async fn store_online(&self) -> bool {
-        let store = self.store.clone();
         tokio::time::timeout(self.store_timeout, async move {
-            store.lock().await.online().await
+            let store = self.store.read().await;
+            store.clone().online().await
         })
         .await
         .unwrap_or(false)
@@ -682,10 +636,10 @@ impl Registry {
         self.reconciler.start(registry).await;
     }
 
-    /// Stops the core registry, which at the moment only revokes the persistent store lease.
+    /// Wait for in-flight operations before revoking the persistent store lease.
     pub(crate) async fn stop(&self) {
         tokio::time::timeout(std::time::Duration::from_secs(1), async move {
-            let store = self.store.lock().await;
+            let store = self.store.write().await;
             store.revoke().await
         })
         .await
@@ -695,8 +649,7 @@ impl Registry {
     /// Initialise the registry with the content of the persistent store.
     async fn init(&self) -> Result<(), SvcError> {
         {
-            let store = self.store.clone();
-            let mut store = store.lock().await;
+            let mut store = self.store.write().await;
             self.specs
                 .init(
                     store.deref_mut(),
@@ -715,7 +668,7 @@ impl Registry {
             return Ok(());
         };
         health.init().await?;
-        let mut store = self.store.lock().await;
+        let mut store = self.store.write().await;
         let mut pstor_cache = PStorCache::new(
             store.deref_mut(),
             self.etcd_max_page_size,
