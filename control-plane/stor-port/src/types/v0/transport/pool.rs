@@ -711,6 +711,26 @@ impl From<Pool> for models::Pool {
     }
 }
 
+impl TryFrom<Pool> for models::PoolDrain {
+    type Error = ReplyError;
+
+    fn try_from(pool: Pool) -> Result<Self, Self::Error> {
+        let id = pool.id.to_string();
+        let spec = match pool
+            .config
+            .as_ref()
+            .map(|c| &c.definition.spec.cordon_drain)
+        {
+            Some(Some(crate::types::v0::store::pool::CordonDrainState::Drain(spec))) => {
+                Some(spec.clone().into())
+            }
+            _ => None,
+        };
+        let state = models::PoolDrainStateExt::try_from(pool)?;
+        Ok(Self { id, spec, state })
+    }
+}
+
 impl TryFrom<Pool> for models::PoolDrainStateExt {
     type Error = ReplyError;
 

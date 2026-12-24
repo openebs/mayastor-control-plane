@@ -1255,6 +1255,50 @@ paths:
           $ref: '#/components/responses/ServerError'
       security:
         - JWT: [ ]
+  '/drains/pools':
+    get:
+      tags:
+        - Pools
+      operationId: get_drain_pools
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PoolDrain'
+        '4XX':
+          $ref: '#/components/responses/ClientError'
+        '5XX':
+          $ref: '#/components/responses/ServerError'
+      security:
+        - JWT: [ ]
+  '/drains/pools/{pool_id}':
+    get:
+      tags:
+        - Pools
+      operationId: get_drain_pool
+      parameters:
+        - in: path
+          name: pool_id
+          required: true
+          schema:
+            $ref: '#/components/schemas/PoolId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolDrain'
+        '4XX':
+          $ref: '#/components/responses/ClientError'
+        '5XX':
+          $ref: '#/components/responses/ServerError'
+      security:
+        - JWT: [ ]
   '/pools/{pool_id}':
     get:
       tags:
@@ -1689,29 +1733,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Pool'
-        '4XX':
-          $ref: '#/components/responses/ClientError'
-        '5XX':
-          $ref: '#/components/responses/ServerError'
-      security:
-        - JWT: [ ]
-    get:
-      tags:
-        - Pools
-      operationId: get_pool_drain
-      parameters:
-        - in: path
-          name: pool_id
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PoolDrainStateExt'
         '4XX':
           $ref: '#/components/responses/ClientError'
         '5XX':
@@ -6728,6 +6749,23 @@ components:
       required:
         - phase
         - numMovingReplicas
+    PoolDrain:
+      description: A pool's drain, with the specification it was admitted under and its progress.
+      type: object
+      properties:
+        id:
+          $ref: '#/components/schemas/PoolId'
+        spec:
+          description: |-
+            The drain specification applied to the pool. Absent if the pool no longer carries a
+            drain spec.
+          allOf:
+            - $ref: '#/components/schemas/PoolDrainSpec'
+        state:
+          $ref: '#/components/schemas/PoolDrainStateExt'
+      required:
+        - id
+        - state
     PoolDrainStateExt:
       description: |-
         Progress of a pool drain.
