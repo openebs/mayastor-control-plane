@@ -14,13 +14,10 @@ use crate::{
     runtime,
     shutdown_event::Shutdown,
 };
-use csi_driver::{
-    limiter::VolumeOpGuard,
-    node::internal::{
-        node_plugin_server::{NodePlugin, NodePluginServer},
-        FindVolumeReply, FindVolumeRequest, ForceUnstageVolumeReply, ForceUnstageVolumeRequest,
-        FreezeFsReply, FreezeFsRequest, UnfreezeFsReply, UnfreezeFsRequest, VolumeType,
-    },
+use csi_driver::node::internal::{
+    node_plugin_server::{NodePlugin, NodePluginServer},
+    FindVolumeReply, FindVolumeRequest, ForceUnstageVolumeReply, ForceUnstageVolumeRequest,
+    FreezeFsReply, FreezeFsRequest, UnfreezeFsReply, UnfreezeFsRequest, VolumeType,
 };
 use nodeplugin_svc::TypeOfMount;
 use nvmeadm::{error::NvmeError, nvmf_subsystem::Subsystem};
@@ -78,8 +75,22 @@ impl NodePlugin for NodePluginSvc {
     ) -> Result<Response<ForceUnstageVolumeReply>, Status> {
         let volume_id = request.into_inner().volume_id;
 
-        let _guard = VolumeOpGuard::new_str(&volume_id)?;
+        let uuid = Uuid::parse_str(&volume_id).map_err(|error| {
+            Status::invalid_argument(format!("Invalid volume UUID: {volume_id}, {error}"))
+        })?;
+        let guard = crate::fsfreeze::reserve_unfrozen(uuid)?;
+        let cleanup = Self::force_unstage(uuid, volume_id, self.kubelet_path.clone());
+        crate::fsfreeze::run_unfrozen(guard, cleanup).await?;
+        Ok(Response::new(ForceUnstageVolumeReply {}))
+    }
+}
 
+impl NodePluginSvc {
+    async fn force_unstage(
+        uuid: Uuid,
+        volume_id: String,
+        kubelet_path: String,
+    ) -> Result<(), Status> {
         debug!("Starting cleanup for volume: {volume_id}");
 
         let nqn = format!("{}:{volume_id}", nvme_target_nqn_prefix());
@@ -102,10 +113,6 @@ impl NodePlugin for NodePluginSvc {
                 )))
             }
             Err(NvmeError::NqnNotFound { .. }) => {
-                let uuid = Uuid::parse_str(&volume_id).map_err(|error| {
-                    Status::invalid_argument(format!("Invalid volume UUID: {volume_id}, {error}"))
-                })?;
-
                 if let Ok(Some(device)) = Device::lookup(&uuid).await {
                     let mountpaths = findmnt::get_mountpaths(&device.devname()).await?;
                     debug!(
@@ -120,7 +127,7 @@ impl NodePlugin for NodePluginSvc {
                     lazy_unmount_mountpaths(&mountpaths).await?;
                 } else {
                     let mountpaths =
-                        findmnt::get_csi_mountpaths(&volume_id, Some(&self.kubelet_path)).await?;
+                        findmnt::get_csi_mountpaths(&volume_id, Some(&kubelet_path)).await?;
                     debug!(
                         "Device was not found, detected mount paths: {}, issuing unmount",
                         mountpaths
@@ -131,7 +138,7 @@ impl NodePlugin for NodePluginSvc {
                     );
                     lazy_unmount_mountpaths(&mountpaths).await?;
                 }
-                Ok(Response::new(ForceUnstageVolumeReply {}))
+                Ok(())
             }
             Err(error) => Err(Status::aborted(error.to_string())),
         }

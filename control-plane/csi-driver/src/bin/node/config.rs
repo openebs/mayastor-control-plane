@@ -30,6 +30,7 @@ pub fn nvme_io_tmo() -> String {
 /// Global configuration parameters.
 #[derive(Debug, Default)]
 pub(crate) struct Config {
+    pub(crate) csi_socket: std::path::PathBuf,
     nvme: NvmeConfig,
 }
 impl Config {
