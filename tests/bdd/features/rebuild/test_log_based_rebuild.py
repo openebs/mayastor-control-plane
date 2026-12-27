@@ -10,7 +10,7 @@ from common.deployer import Deployer
 from common.docker import Docker
 from common.fio import Fio
 from common.nvme import nvme_connect, nvme_disconnect, nvme_set_reconnect_delay
-from common.operations import Cluster
+from common.operations import Cluster, wait_node_online
 from openapi.models.child_state import ChildState
 from openapi.models.create_pool_body import CreatePoolBody
 from openapi.models.create_volume_body import CreateVolumeBody
@@ -65,6 +65,10 @@ def init():
 @pytest.fixture(autouse=True)
 def init_scenario(init, disks):
     assert len(disks) == (NUM_VOLUME_REPLICAS + 1)
+    # Scenarios share the cluster and can leave nodes restarting.
+    for node in (NODE_1_NAME, NODE_2_NAME, NODE_3_NAME, NODE_4_NAME):
+        wait_node_online(node)
+
     # Only create 3 pools, so we can control where the initial replicas are placed.
     ApiClient.pools_api().put_node_pool(
         NODE_1_NAME, POOL_1_UUID, CreatePoolBody(disks=[f"aio://{disks[0]}"])
