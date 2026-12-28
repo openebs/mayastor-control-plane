@@ -22,12 +22,12 @@ pub(crate) struct EtcdSingletonLock {
 }
 
 #[derive(Clone)]
-pub(crate) struct LeaseLockInfo(Arc<parking_lot::Mutex<LeaseLockInfoInner>>);
+pub(crate) struct LeaseLockInfo(Arc<parking_lot::RwLock<LeaseLockInfoInner>>);
 impl LeaseLockInfo {
     /// Get the lease lock pair, (lease_id, lock_key)
     /// Returns `Error::NotReady` if the lease is not active
     pub(crate) fn lease_lock(&self) -> Result<(i64, String), Error> {
-        let info = self.0.lock();
+        let info = self.0.read();
         match info.lease_id {
             Some(id) => Ok((id, info.lock_key.clone())),
             None => Err(Error::NotReady {
@@ -53,18 +53,18 @@ impl LeaseLockInfo {
     /// None => The lease is temporarily unavailable.
     /// Some(id) => This lease id is used for all put requests.
     fn set_lease(&self, lease_id: Option<i64>) {
-        let mut lease_info = self.0.lock();
+        let mut lease_info = self.0.write();
         lease_info.lease_id = lease_id;
     }
 
     /// New `Self` with the provided `lease_id` and `lock_key`
     fn new(lease_id: i64, lock_key: &str, client: &Client) -> Self {
-        Self(Arc::new(parking_lot::Mutex::new(LeaseLockInfoInner::new(
+        Self(Arc::new(parking_lot::RwLock::new(LeaseLockInfoInner::new(
             lease_id, lock_key, client,
         ))))
     }
     fn lease_info_inner(&self) -> LeaseLockInfoInner {
-        self.0.lock().clone()
+        self.0.read().clone()
     }
 }
 
