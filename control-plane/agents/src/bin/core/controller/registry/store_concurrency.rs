@@ -1,4 +1,5 @@
-use crate::{controller::registry::Registry, CliArgs};
+use super::Registry;
+use crate::CliArgs;
 use clap::{CommandFactory, FromArgMatches};
 use deployer_cluster::{Cluster, ClusterBuilder};
 use std::time::Duration;

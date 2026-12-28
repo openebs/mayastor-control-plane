@@ -12,9 +12,6 @@ pub(crate) mod node;
 pub(crate) mod pool;
 /// The registry which contains all the resources.
 pub(crate) mod registry;
-#[cfg(test)]
-#[path = "tests/store_concurrency.rs"]
-mod store_concurrency;
 /// The volume related operations.
 pub(crate) mod volume;
 /// The watch related operations.

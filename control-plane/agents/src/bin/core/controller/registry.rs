@@ -799,3 +799,6 @@ impl Registry {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod store_concurrency;
