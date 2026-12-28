@@ -1,5 +1,6 @@
 use crate::infra::{
-    async_trait, grpc_mtls::GrpcMtls, Builder, ComponentAction, Error, IoEngine, StartOptions,
+    async_trait, dr_mover, grpc_mtls::GrpcMtls, Builder, ComponentAction, Error, IoEngine,
+    StartOptions,
 };
 use composer::{Binary, ContainerSpec};
 use rpc::io_engine::{IoEngineApiVersion, RpcHandle};
@@ -126,6 +127,14 @@ impl ComponentAction for IoEngine {
                 spec = spec.with_args(vec!["--events-url", nats_server_url]);
             }
 
+            // As in the io-engine pod, a dr mover runs beside each io-engine and reaches it
+            // over a socket in a directory only the two share. The engine is not told the
+            // socket yet: it serves none until its snapshot rebuild stream is there.
+            if options.dr && i < options.io_engines {
+                let (host, dir) = dr_mover::socket_dir(&name)?;
+                spec = spec.with_bind(&host, dir);
+            }
+
             cfg = cfg.add_container_spec(spec)
         }
         Ok(cfg)
@@ -223,7 +232,7 @@ impl IoEngine {
     pub fn name(i: u32, _options: &StartOptions) -> String {
         format!("io-engine-{}", i + 1)
     }
-    fn idle_name(i: u32, options: &StartOptions) -> String {
+    pub(crate) fn idle_name(i: u32, options: &StartOptions) -> String {
         let index = if options.idle_io_engines == 0 {
             i + 1
         } else {
