@@ -46,10 +46,10 @@ fi
 # build test dependencies
 cargo build --bins
 
-packages=""
-for package in deployer-cluster grpc agents rest io-engine-tests shutdown csi-driver; do
-  packages="$packages -p $package"
-done
+# The utils/dependencies submodule's crates are workspace members as path
+# dependencies, so --workspace picks them up; their tests belong to that repo.
+excludes=$(cargo metadata --no-deps --format-version 1 \
+  | jq -r '.packages[] | select(.manifest_path | contains("/utils/dependencies/")) | "--exclude \(.name)"')
 
 # Tests which start containers live in a `deployer` module: their clusters share
 # container names, networks and host ports, so they run one at a time, and the rest
@@ -58,8 +58,8 @@ done
 # run to deployer tests: with ARGS, everything runs one at a time, as before.
 # shellcheck disable=SC2086
 if [ -z "$ARGS" ]; then
-  cargo test ${packages} ${OPTS} -- --skip deployer::
-  cargo test ${packages} --lib --bins --tests ${OPTS} -- deployer:: --test-threads=1
+  cargo test --workspace ${excludes} ${OPTS} -- --skip deployer::
+  cargo test --workspace ${excludes} --lib --bins --tests ${OPTS} -- deployer:: --test-threads=1
 else
-  cargo test ${packages} ${OPTS} -- ${ARGS} --test-threads=1
+  cargo test --workspace ${excludes} ${OPTS} -- ${ARGS} --test-threads=1
 fi

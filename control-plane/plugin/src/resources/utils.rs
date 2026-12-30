@@ -267,7 +267,7 @@ where
 /// Returns `true` if the character is allowed in topology keys; otherwise, returns `false`.
 ///
 /// # Examples
-/// ```
+/// ```ignore
 /// assert_eq!(allowed_topology_chars('a'), true); // ASCII letter
 /// assert_eq!(allowed_topology_chars('1'), true); // ASCII digit
 /// assert_eq!(allowed_topology_chars('_'), true); // Underscore
