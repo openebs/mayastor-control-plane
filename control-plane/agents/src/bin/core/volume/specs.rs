@@ -112,11 +112,13 @@ pub(crate) async fn volume_replica_remove_candidate(
     spec.trace_span(|| tracing::trace!("Volume Replica removal candidates: {:?}", candidates));
 
     if let Some(drain_cfg) = spec.metadata.drain_config() {
-        return candidates
-            .next_drain_removal_candidate(drain_cfg, evict_for_drain)
-            .ok_or_else(|| SvcError::ReplicaRemovalNoCandidates {
+        return match candidates.next_drain_removal_candidate(drain_cfg, evict_for_drain) {
+            None => Err(SvcError::ReplicaRemovalNoCandidates {
                 id: spec.uuid_str(),
-            });
+            }),
+            Some(None) => Err(SvcError::RestrictedReplicaCount {}),
+            Some(Some(candidate)) => Ok(candidate),
+        };
     }
 
     match candidates.next_down() {
