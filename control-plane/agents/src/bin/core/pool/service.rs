@@ -31,9 +31,10 @@ use stor_port::{
     types::v0::{
         store::{pool::PoolSpec, replica::ReplicaSpec},
         transport::{
-            CreatePool, CreateReplica, DestroyPool, DestroyReplica, ExpandPool, Filter, GetPools,
-            GetPoolsSmartResponse, GetReplicas, LabelPool, NodeId, Pool, PoolDeleteResult, PoolId,
-            Replica, ResizeReplica, ShareReplica, UnlabelPool, UnshareReplica, VolumeId,
+            CreatePool, CreateReplica, DestroyPool, DestroyReplica, DiskSmart, ExpandPool, Filter,
+            GetPools, GetPoolsSmartResponse, GetReplicas, LabelPool, NodeId, Pool,
+            PoolDeleteResult, PoolError, PoolErrorCode, PoolId, PoolSmart, Replica, ResizeReplica,
+            ShareReplica, UnlabelPool, UnshareReplica, VolumeId,
         },
     },
 };
@@ -513,36 +514,91 @@ impl Service {
     }
 
     /// Get SMART / health information for pools, dispatched by filter.
+    /// Pools which are not loaded, eg: because their disk is gone, are reported from their specs.
     #[tracing::instrument(level = "info", skip(self), err)]
     async fn get_pools_smart_inner(
         &self,
         request: &GetPoolsSmartRequest,
     ) -> Result<GetPoolsSmartResponse, SvcError> {
-        match &request.filter {
-            GetPoolsSmartFilter::Node(node_id) => {
-                let node = self.registry.node_wrapper(node_id).await?;
-                node.get_pools_smart(request).await
-            }
+        let (node_id, pool_id) = match &request.filter {
+            GetPoolsSmartFilter::Node(node_id) => (node_id.clone(), None),
             GetPoolsSmartFilter::Pool(pool_id) => {
-                let node_id = self
-                    .registry
-                    .pool_node(pool_id)
-                    .await
-                    .context(PoolNotFound {
-                        pool_id: pool_id.clone(),
-                    })?;
-                let node = self.registry.node_wrapper(&node_id).await?;
-                node.get_pools_smart(request).await
+                (self.smart_pool_node(pool_id).await?, Some(pool_id))
             }
             GetPoolsSmartFilter::NodePool(node_id, pool_id) => {
-                if self.registry.pool_node(pool_id).await.as_ref() != Some(node_id) {
+                if &self.smart_pool_node(pool_id).await? != node_id {
                     return Err(SvcError::PoolNotFound {
                         pool_id: pool_id.clone(),
                     });
                 }
-                let node = self.registry.node_wrapper(node_id).await?;
-                node.get_pools_smart(request).await
+                (node_id.clone(), Some(pool_id))
             }
+        };
+
+        // Fails if the node is not online.
+        let node = self.registry.node_wrapper(&node_id).await?;
+        let mut response = node.get_pools_smart(request).await?;
+
+        // The io-engine leaves out the pools it has not loaded.
+        let unloaded = self
+            .specs()
+            .pools()
+            .into_iter()
+            .filter(|spec| spec.node == node_id && pool_id.is_none_or(|id| id == &spec.id))
+            .filter(|spec| !response.pools.iter().any(|p| p.name == spec.id.as_str()))
+            .map(|spec| unloaded_pool_smart(&spec))
+            .collect::<Vec<_>>();
+        response.pools.extend(unloaded);
+
+        Ok(response)
+    }
+
+    /// Get the node of the pool, using its spec when the pool is not loaded on any node.
+    async fn smart_pool_node(&self, pool_id: &PoolId) -> Result<NodeId, SvcError> {
+        match self.registry.pool_node(pool_id).await {
+            Some(node_id) => Ok(node_id),
+            None => self.specs().spec_pool_node(pool_id).context(PoolNotFound {
+                pool_id: pool_id.clone(),
+            }),
         }
+    }
+}
+
+/// SMART response for a pool which is not loaded by the io-engine: there is no SMART data, only
+/// the reason why the pool is not loaded, when known.
+fn unloaded_pool_smart(spec: &PoolSpec) -> PoolSmart {
+    let diag = spec.metadata.runtime.diag.as_ref();
+    let error = diag
+        .and_then(|diag| diag.error.as_ref())
+        // The node has just replied, so these are left over from when it was not online.
+        .filter(|error| {
+            !matches!(
+                error.code,
+                PoolErrorCode::NodeIsOffline | PoolErrorCode::NodeIsUnknown
+            )
+        });
+    let error = match error {
+        Some(PoolError {
+            code,
+            msg: Some(msg),
+        }) => format!("pool is not loaded: {code:?}: {msg}"),
+        Some(PoolError { code, msg: None }) => format!("pool is not loaded: {code:?}"),
+        None => "pool is not loaded".to_string(),
+    };
+    PoolSmart {
+        name: spec.id.to_string(),
+        node: spec.node.clone(),
+        // Only the io-engine knows the pool uuid.
+        uuid: String::new(),
+        disks: spec
+            .disks
+            .iter()
+            .map(|disk| DiskSmart {
+                disk_uri: disk.to_string(),
+                supported: false,
+                smart: None,
+                error: Some(error.clone()),
+            })
+            .collect(),
     }
 }
