@@ -62,14 +62,20 @@ use utils::tracing_telemetry::default_tracing_tags;
 const RUST_LOG_SILENCE_DEFAULTS: &str =
     "h2=info,hyper=info,tower_buffer=info,tower=info,rustls=info,reqwest=info,tokio_util=info,async_io=info,polling=info,tonic=info,want=info,mio=info,bollard=info,composer=info";
 
-#[tokio::test]
-async fn smoke_test() {
-    // make sure the cluster can bootstrap properly
-    let _cluster = ClusterBuilder::builder()
-        .with_pull_policy(composer::ImagePullPolicy::Always)
-        .build()
-        .await
-        .expect("Should bootstrap the cluster!");
+/// Tests which start containers, so test.sh runs them one at a time.
+#[cfg(test)]
+mod deployer {
+    use super::ClusterBuilder;
+
+    #[tokio::test]
+    async fn smoke_test() {
+        // make sure the cluster can bootstrap properly
+        let _cluster = ClusterBuilder::builder()
+            .with_pull_policy(composer::ImagePullPolicy::Always)
+            .build()
+            .await
+            .expect("Should bootstrap the cluster!");
+    }
 }
 
 /// Default options to create a cluster

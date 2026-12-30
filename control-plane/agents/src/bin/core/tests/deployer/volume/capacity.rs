@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use crate::volume::RECONCILE_TIMEOUT_SECS;
+use crate::deployer::volume::RECONCILE_TIMEOUT_SECS;
 use deployer_cluster::{Cluster, ClusterBuilder, FindVolumeRequest};
 use grpc::operations::volume::traits::VolumeOperations;
 use std::{collections::HashMap, convert::TryFrom, time::Duration};

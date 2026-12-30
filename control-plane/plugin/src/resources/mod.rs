@@ -368,6 +368,6 @@ pub fn confirm(question: &str, help: &str, yes: bool) -> Result<(), Error> {
     }
 }
 
-/// Tabular Output Tests.
+/// Tabular output tests, against a deployer cluster.
 #[cfg(test)]
-mod tests;
+mod deployer;
