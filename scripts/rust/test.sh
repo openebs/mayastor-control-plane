@@ -46,9 +46,20 @@ fi
 # build test dependencies
 cargo build --bins
 
-cargo_test="cargo test"
+packages=""
 for package in deployer-cluster grpc agents rest io-engine-tests shutdown csi-driver; do
-    cargo_test="$cargo_test -p $package"
+  packages="$packages -p $package"
 done
 
-$cargo_test ${OPTS} -- ${ARGS} --test-threads=1
+# Tests which start containers live in a `deployer` module: their clusters share
+# container names, networks and host ports, so they run one at a time, and the rest
+# run in parallel first.
+# libtest ORs its name filters, so a filter given in ARGS cannot narrow the serial
+# run to deployer tests: with ARGS, everything runs one at a time, as before.
+# shellcheck disable=SC2086
+if [ -z "$ARGS" ]; then
+  cargo test ${packages} ${OPTS} -- --skip deployer::
+  cargo test ${packages} --lib --bins --tests ${OPTS} -- deployer:: --test-threads=1
+else
+  cargo test ${packages} ${OPTS} -- ${ARGS} --test-threads=1
+fi
