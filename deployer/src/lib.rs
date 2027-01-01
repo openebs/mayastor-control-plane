@@ -35,6 +35,10 @@ pub struct StopOptions {
     /// In the form of "prefix.name"
     #[clap(short, long, default_value = DEFAULT_CLUSTER_LABEL)]
     pub cluster_label: ClusterLabel,
+
+    /// Stop the cluster which was started with this slot, leaving those on other slots alone.
+    #[clap(long, conflicts_with = "cluster_label")]
+    pub cluster_slot: Option<u32>,
 }
 
 #[derive(Debug, Default, Parser)]
@@ -51,6 +55,37 @@ pub struct ListOptions {
     /// Label for the cluster
     #[clap(short, long, default_value = DEFAULT_CLUSTER_LABEL)]
     pub cluster_label: ClusterLabel,
+
+    /// List the cluster which was started with this slot.
+    /// Use with --no-docker to show the ip of each container.
+    #[clap(long, conflicts_with = "cluster_label")]
+    pub cluster_slot: Option<u32>,
+}
+
+/// The name of the cluster which runs on the given slot.
+fn slot_cluster_name(slot: u32) -> String {
+    format!("c{}", slot + 1)
+}
+
+/// Lock the setup of the network which is shared by all slots, until dropped, as it may be
+/// created or removed by more than one deployer at the same time.
+fn lock_slots_network() -> Result<std::fs::File, Error> {
+    let file = std::fs::File::create(format!("{}/{SLOTS_NETWORK}.lock", host_tmp()?))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Setup the composer for the cluster which runs on the given slot, if any.
+fn configure_slot(slot: Option<u32>, cfg: Builder) -> Result<Builder, Error> {
+    let Some(slot) = slot else {
+        return Ok(cfg);
+    };
+    let name = slot_cluster_name(slot);
+    Ok(cfg
+        .name(&name)
+        .with_shared_network(SLOTS_NETWORK, &format!("10.1.{slot}.0/24"))?
+        .with_container_prefix(&format!("{name}_"))
+        .with_publish_ports(slot == 0))
 }
 
 /// Label for a cluster: $filter.name = $name
@@ -323,9 +358,12 @@ pub struct StartOptions {
     #[clap(short, long, default_value = DEFAULT_CLUSTER_LABEL)]
     pub cluster_label: ClusterLabel,
 
-    /// The slot of the cluster, which allows clusters to run at the same time: see
-    /// [`Self::with_cluster_slot`].
-    #[clap(skip)]
+    /// Run the cluster on a slot, starting from 0, so it can run at the same time as the clusters
+    /// on other slots, but not with one which was started without a slot.
+    /// The containers of slot 0 are prefixed by c1_, those of slot 1 by c2_, and so on.
+    /// Only the ports of slot 0 are published on the host. The containers of the other slots are
+    /// reached through their own ip: see list --no-docker.
+    #[clap(long, conflicts_with = "cluster_label")]
     pub(crate) cluster_slot: Option<u32>,
 
     /// Uid of the cluster.
@@ -789,7 +827,7 @@ impl StartOptions {
     #[must_use]
     pub fn with_cluster_slot(mut self, slot: u32) -> Self {
         self.cluster_slot = Some(slot);
-        self.cluster_label.name = format!("c{}", slot + 1);
+        self.cluster_label.name = slot_cluster_name(slot);
         self
     }
     #[must_use]
@@ -952,13 +990,18 @@ impl StartOptions {
         self.cluster_slot.unwrap_or(0) * SLOT_CORES
     }
 
-    /// How many cores the cluster is pinned to: the io-engines' and fio's.
-    fn pinned_cores(&self) -> u32 {
+    /// How many cores are used by the io-engines.
+    fn io_engines_cores(&self) -> u32 {
         let cores = 1.max(self.io_engine_cores);
-        let io_engines = match self.io_engine_isolate {
+        match self.io_engine_isolate {
             true => (self.io_engines + self.idle_io_engines) * cores,
             false => cores,
-        };
+        }
+    }
+
+    /// How many cores the cluster is pinned to: the io-engines' and fio's.
+    fn pinned_cores(&self) -> u32 {
+        let io_engines = self.io_engines_cores();
         match self.fio_spdk || self.csi_node {
             // fio's is always the one after as many cores as there are io-engines
             true => io_engines.max(self.io_engines + 1),
@@ -1006,29 +1049,71 @@ impl StartOptions {
 
     /// Setup the composer for the cluster's slot.
     pub fn configure_slot(&self, cfg: Builder) -> Result<Builder, Error> {
-        let Some(slot) = self.cluster_slot else {
-            return Ok(cfg);
-        };
-        Ok(cfg
-            .with_shared_network(SLOTS_NETWORK, &format!("10.1.{slot}.0/24"))?
-            .with_container_prefix(&self.container_prefix())
-            .with_publish_ports(slot == 0))
+        configure_slot(self.cluster_slot, cfg)
     }
 
+    /// Validate that the cluster can run on the slot.
+    fn validate_slot(&self) -> Result<(), Error> {
+        let Some(slot) = self.cluster_slot else {
+            return Ok(());
+        };
+        if slot >= max_slots() {
+            return Err(format!(
+                "Slot {slot} needs cores {}-{}, which don't exist: the last slot is {}",
+                self.first_core(),
+                self.first_core() + SLOT_CORES - 1,
+                max_slots() - 1
+            )
+            .into());
+        }
+        if self.io_engines_cores() > SLOT_CORES {
+            return Err(format!(
+                "The io-engines need {} cores, but each slot only has {SLOT_CORES}",
+                self.io_engines_cores()
+            )
+            .into());
+        }
+        if slot > 0 && self.needs_host() {
+            return Err(
+                "The ha agents, the rwx vm and the persistent etcd are only supported on slot 0"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Start the cluster.
     pub async fn start(&self) -> Result<ComposeTestNt, Error> {
+        self.validate_slot()?;
+        match self.cluster_slot {
+            // ensure the label matches the slot
+            Some(slot) => self.clone().with_cluster_slot(slot).start_cluster().await,
+            None => self.start_cluster().await,
+        }
+    }
+
+    async fn start_cluster(&self) -> Result<ComposeTestNt, Error> {
         let components = Components::new(self.clone());
+        let lock = self
+            .cluster_slot
+            .map(|_| lock_slots_network())
+            .transpose()?;
         let compose_builder = Builder::new()
             .name(&self.cluster_label.name())
-            .label_prefix(&self.cluster_label.prefix())
+            .label_prefix(&self.cluster_label.prefix());
+        let compose_builder = self
+            .configure_slot(compose_builder)?
             .with_clean(false)
             .with_base_image(self.base_image.clone())
             .with_prune_reuse(!self.reuse_cluster, self.reuse_cluster, self.reuse_cluster)
             .autorun(false)
             .with_rust_log(self.rust_log.clone())
             .with_rust_log_silence(self.rust_log_silence.clone())
+            // this also creates the network
             .load_existing_containers()
-            .await
-            .configure(components.clone())?;
+            .await;
+        drop(lock);
+        let compose_builder = compose_builder.configure(components.clone())?;
 
         let composer = ComposeTestNt::new(compose_builder).await?;
 
@@ -1048,6 +1133,7 @@ impl StartOptions {
         if self.show_info {
             let lister = ListOptions {
                 cluster_label: self.cluster_label.clone(),
+                cluster_slot: self.cluster_slot,
                 ..Default::default()
             };
             lister.list_simple().await?;
@@ -1057,26 +1143,43 @@ impl StartOptions {
 }
 impl StopOptions {
     pub async fn stop(&self) -> Result<(), Error> {
+        let label = self.cluster_label.with_slot(self.cluster_slot);
+        // Otherwise we'd be setting up the network shared by all slots, which would remove the one
+        // from the regular cluster, along with its containers.
+        if self.cluster_slot.is_some() && !label.has_containers()? {
+            tracing::info!("No containers found for {label}");
+            return Ok(());
+        }
         let composer = Builder::new()
-            .name(&self.cluster_label.name())
-            .label_prefix(&self.cluster_label.prefix())
+            .name(&label.name())
+            .label_prefix(&label.prefix())
             .with_prune(false)
-            .with_clean(true)
-            .build()
-            .await?;
+            .with_clean(true);
+        let composer = configure_slot(self.cluster_slot, composer)?.build().await?;
         tracing::trace!("Stopping network containers");
         let _ = composer.stop_network_containers().await;
         tracing::trace!("Removing network containers");
         composer
-            .remove_network_containers(&self.cluster_label.name())
+            .remove_network_containers(composer.network_name())
             .await?;
-        RwxVm::stop()?;
+        if self.cluster_slot.is_some() {
+            let _lock = lock_slots_network()?;
+            // This fails if it's still in use by the clusters on other slots.
+            let _ = std::process::Command::new("docker")
+                .args(["network", "rm", SLOTS_NETWORK])
+                .output();
+        }
+        // The vm only runs on the first slot.
+        if matches!(self.cluster_slot, None | Some(0)) {
+            RwxVm::stop()?;
+        }
         Ok(())
     }
 }
 impl ListOptions {
     fn list_docker(&self) -> Result<(), Error> {
-        let label_filter = format!("label={}", self.cluster_label.filter());
+        let label = self.cluster_label.with_slot(self.cluster_slot);
+        let label_filter = format!("label={}", label.filter());
         let mut args = vec!["ps", "-a", "--filter", &label_filter];
         if let Some(format) = &self.format {
             args.push("--format");
@@ -1087,13 +1190,17 @@ impl ListOptions {
     }
     /// Simple listing of all started components
     pub async fn list_simple(&self) -> Result<(), Error> {
+        let label = self.cluster_label.with_slot(self.cluster_slot);
+        // See stop.
+        if self.cluster_slot.is_some() && !label.has_containers()? {
+            return Ok(());
+        }
         let cfg = Builder::new()
-            .name(&self.cluster_label.name())
-            .label_prefix(&self.cluster_label.prefix())
+            .name(&label.name())
+            .label_prefix(&label.prefix())
             .with_prune_reuse(false, false, false)
-            .with_clean(false)
-            .build()
-            .await?;
+            .with_clean(false);
+        let cfg = configure_slot(self.cluster_slot, cfg)?.build().await?;
 
         let containers = cfg.list_cluster_containers().await?;
         let mut components = Vec::with_capacity(containers.len());
@@ -1102,7 +1209,7 @@ impl ListOptions {
                 None => None,
                 Some(networks) => match networks.networks {
                     None => None,
-                    Some(network) => match network.get(&self.cluster_label.name()) {
+                    Some(network) => match network.get(cfg.network_name()) {
                         None => None,
                         Some(endpoint) => endpoint.ip_address.clone(),
                     },
@@ -1151,6 +1258,21 @@ impl ClusterLabel {
     /// Get the network name
     pub fn name(&self) -> String {
         self.name.clone()
+    }
+    /// The label of the cluster on the given slot, if any, otherwise it's the same.
+    fn with_slot(&self, slot: Option<u32>) -> Self {
+        Self {
+            prefix: self.prefix.clone(),
+            name: slot.map_or_else(|| self.name(), slot_cluster_name),
+        }
+    }
+    /// Whether there are any containers with this label.
+    fn has_containers(&self) -> Result<bool, Error> {
+        let output = std::process::Command::new("docker")
+            .args(["ps", "-aq", "--filter", &format!("label={}", self.filter())])
+            .output()?;
+        build_error("docker", output.status.code())?;
+        Ok(!output.stdout.is_empty())
     }
     /// Get the network as the filter
     pub fn filter(&self) -> String {
