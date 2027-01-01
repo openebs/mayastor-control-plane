@@ -1355,6 +1355,8 @@ pub struct ComposeTestNt {
     composer: composer::ComposeTest,
     name: String,
     shutdown_order: Vec<Vec<String>>,
+    /// Whether a panic is expected, so it's not reported.
+    expect_panic: bool,
     /// Dropped after the containers are removed.
     guard: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -1380,8 +1382,13 @@ impl ComposeTestNt {
             composer,
             name,
             shutdown_order: vec![],
+            expect_panic: false,
             guard: None,
         })
+    }
+    /// Don't dump the logs into the report on panic, as it's expected.
+    pub fn set_expect_panic(&mut self, expect_panic: bool) {
+        self.expect_panic = expect_panic;
     }
     /// Hold on to the guard until the containers are removed.
     pub fn set_guard(&mut self, guard: impl std::any::Any + Send + Sync) {
@@ -1417,10 +1424,14 @@ impl ComposeTestNt {
     /// Useful when failing without a panic, ex: when the cluster fails to start, as the
     /// containers may be removed on drop, along with their logs.
     pub fn dump_failure_logs(&self) {
+        self.print_failure_logs();
+        self.dump_report_logs();
+    }
+
+    fn print_failure_logs(&self) {
         if self.logs_on_panic() {
             self.print_all_logs();
         }
-        self.dump_report_logs();
     }
 
     /// The directory where the logs of failed tests are dumped, if enabled.
@@ -1532,7 +1543,10 @@ impl Drop for ComposeTestNt {
         use std::process::Command;
 
         if std::thread::panicking() {
-            self.dump_failure_logs();
+            self.print_failure_logs();
+            if !self.expect_panic {
+                self.dump_report_logs();
+            }
         }
 
         if self.clean() && (!std::thread::panicking() || self.clean_on_panic()) {

@@ -963,6 +963,7 @@ pub struct ClusterBuilder {
     rest_timeout: std::time::Duration,
     grpc_timeout: TimeoutOptions,
     exclusive: bool,
+    expect_panic: bool,
 }
 
 #[derive(Default)]
@@ -994,6 +995,7 @@ impl ClusterBuilder {
             rest_timeout: Duration::from_secs(5),
             grpc_timeout: grpc_timeout_opts(),
             exclusive: false,
+            expect_panic: false,
         }
         .with_default_tracing()
     }
@@ -1344,6 +1346,13 @@ impl ClusterBuilder {
         cluster.builder = self;
         Ok(cluster)
     }
+    /// The test is expected to panic, so its logs are not dumped into the ci-report.
+    /// Use along with `#[should_panic]`, which we have no way of knowing about.
+    #[must_use]
+    pub fn with_expect_panic(mut self) -> Self {
+        self.expect_panic = true;
+        self
+    }
     /// Don't run alongside any other cluster.
     /// For tests which act on resources shared by all clusters, ex: all of the host's nvme devices.
     #[must_use]
@@ -1456,6 +1465,7 @@ impl ClusterBuilder {
 
         let mut composer = ComposeTestNt::new(compose_builder).await?;
         composer.set_guard(slot);
+        composer.set_expect_panic(self.expect_panic);
 
         let mut cluster = Cluster::new(
             self.trace,
