@@ -59,6 +59,16 @@ jobs:
           hide-cachix-token: true
           rust-cache: true
 
+      # This takes over a minute, so do it in the background whilst we build everything else.
+      # If the rwx test needs it before it's complete, then it waits for it. And if it fails, the
+      # test builds it again, and reports it. Without kvm, as on arm, the test is skipped.
+      - name: Start building the rwx VM
+        if: runner.arch == 'X64'
+        run: |
+          mkdir -p ci-report
+          nohup nix-shell --run "./deployer/misc/rwx-vm/build.sh" \
+            > ci-report/rwx-vm-nix-build-ahead.txt 2>&1 < /dev/null &
+
       - name: Build rust binaries
         run: nix-shell --run "cargo build --bins"
 

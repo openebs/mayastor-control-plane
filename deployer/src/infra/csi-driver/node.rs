@@ -299,30 +299,26 @@ impl CsiNode {
     }
 
     async fn wait_node_vm() -> Result<(), Error> {
-        // Step 1: Wait till CSI node's gRPC server is registered and is ready
-        // to serve API requests.
+        // Wait till CSI node's gRPC server is ready to serve API requests.
+        // The port is forwarded by qemu, which accepts connections before the vm does, and then
+        // takes increasingly longer to retry. So rather than waiting on a connection which was
+        // made too early, give up on it and try again with a new one.
         let endpoint = Endpoint::try_from("http://127.0.0.1:50059")?
             .connect_timeout(Duration::from_millis(150));
 
-        let channel = loop {
-            match endpoint.connect().await {
-                Ok(channel) => break channel,
-                Err(_) => sleep(Duration::from_millis(25)).await,
-            }
-        };
-
-        // Step 2: Make sure we can perform a successful RPC call.
-        let mut client = IdentityClient::new(channel);
         loop {
-            match client
-                .get_plugin_info(GetPluginInfoRequest::default())
-                .await
-            {
-                Ok(_) => break,
-                Err(_) => sleep(Duration::from_millis(25)).await,
+            let probe = async {
+                let channel = endpoint.connect().await.ok()?;
+                IdentityClient::new(channel)
+                    .get_plugin_info(GetPluginInfoRequest::default())
+                    .await
+                    .ok()
+            };
+            let ready = tokio::time::timeout(Duration::from_millis(500), probe).await;
+            if matches!(ready, Ok(Some(_))) {
+                return Ok(());
             }
+            sleep(Duration::from_millis(100)).await;
         }
-
-        Ok(())
     }
 }
