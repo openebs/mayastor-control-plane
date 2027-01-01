@@ -81,6 +81,12 @@ jobs:
           # includes both unit and integration tests
           nix-shell --run "./scripts/rust/test.sh"
 
+      - name: Report Test Times
+        if: always()
+        run: |
+          ./scripts/rust/test-times-summary.sh ci-report/cluster-test-times.txt \
+            "Deployer test times: ${{ matrix.runner }}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Cleanup
         if: always()
         run: |
