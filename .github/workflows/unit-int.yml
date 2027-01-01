@@ -1,5 +1,8 @@
 name: Integration CI
 on:
+  push:
+    branches:
+      - xxx
   workflow_call:
     inputs:
       io-engine-img:
