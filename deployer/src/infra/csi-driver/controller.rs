@@ -10,8 +10,6 @@ use tower::service_fn;
 
 use rpc::csi::{identity_client::IdentityClient, GetPluginInfoRequest};
 
-const CSI_SOCKET: &str = "/var/tmp/csi-controller.sock";
-
 #[async_trait]
 impl ComponentAction for CsiController {
     fn configure(&self, options: &StartOptions, cfg: Builder) -> Result<Builder, Error> {
@@ -25,10 +23,13 @@ impl ComponentAction for CsiController {
             }
 
             let mut binary = Binary::from_dbg("csi-controller")
-                .with_args(vec!["--rest-endpoint", "http://rest:8081"])
+                .with_args(vec![
+                    "--rest-endpoint",
+                    &format!("http://{}:8081", options.host("rest")),
+                ])
                 // Make sure that CSI socket is always under shared directory
                 // regardless of what its default value is.
-                .with_args(vec!["--csi-socket", CSI_SOCKET])
+                .with_args(vec!["--csi-socket", &CsiController::socket(options)])
                 // Disable force unstage volume. TODO: remove the flag and fix test.
                 .with_args(vec!["--force-unstage-volume", "false"]);
 
@@ -37,7 +38,7 @@ impl ComponentAction for CsiController {
             }
 
             if cfg.container_exists("jaeger") {
-                let jaeger_config = format!("jaeger.{}", cfg.get_name());
+                let jaeger_config = options.host("jaeger");
                 binary = binary.with_args(vec!["--jaeger", &jaeger_config])
             };
 
@@ -72,12 +73,17 @@ impl ComponentAction for CsiController {
         // to serve API requests.
         let endpoint =
             Endpoint::try_from("http://[::]:50051")?.connect_timeout(Duration::from_millis(100));
+        let socket = CsiController::socket(options);
         let channel = loop {
+            let socket = socket.clone();
             match endpoint
-                .connect_with_connector(service_fn(|_: Uri| async {
-                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
-                        UnixStream::connect(CSI_SOCKET).await?,
-                    ))
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let socket = socket.clone();
+                    async move {
+                        Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                            UnixStream::connect(socket).await?,
+                        ))
+                    }
                 }))
                 .await
             {
@@ -100,5 +106,12 @@ impl ComponentAction for CsiController {
         }
 
         Ok(())
+    }
+}
+
+impl CsiController {
+    /// The socket path for the csi-controller plugin.
+    pub fn socket(options: &StartOptions) -> String {
+        options.csi_socket("controller")
     }
 }

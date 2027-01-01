@@ -57,6 +57,16 @@ async fn test_setup_(auth: &bool, http_restrict: bool) -> Cluster {
         .unwrap()
 }
 
+// The url of the cluster's https REST server.
+fn https_url(cluster: &Cluster) -> String {
+    format!("https://{}:8080", cluster.composer().container_ip("rest"))
+}
+
+// The address of the cluster's http REST server.
+fn http_addr(cluster: &Cluster) -> String {
+    format!("{}:8081", cluster.composer().container_ip("rest"))
+}
+
 // Return a bearer token to be sent with REST requests.
 fn bearer_token() -> String {
     let token_file = std::env::current_dir()
@@ -89,7 +99,7 @@ async fn client() {
 async fn client_test(cluster: &Cluster, auth: &bool) {
     let test = cluster.composer();
     let client = RestClient::new(
-        "https://localhost:8080",
+        &https_url(cluster),
         true,
         match auth {
             true => Some(bearer_token()),
@@ -494,7 +504,7 @@ async fn client_test(cluster: &Cluster, auth: &bool) {
     );
 
     let http_client = RestClient::new(
-        "http://localhost:8081",
+        &format!("http://{}", http_addr(cluster)),
         true,
         match auth {
             true => Some(bearer_token()),
@@ -509,7 +519,7 @@ async fn client_test(cluster: &Cluster, auth: &bool) {
     assert!(nodes.status() == Some(apis::StatusCode::MISDIRECTED_REQUEST));
 
     // The liveness probe is served over plain HTTP.
-    let live_status = http_probe_status("localhost:8081", "/live").await;
+    let live_status = http_probe_status(&http_addr(cluster), "/live").await;
     assert!(
         live_status.starts_with("HTTP/1.1 200"),
         "unexpected liveness probe status line: {}",
@@ -648,13 +658,13 @@ async fn wait_until_node_not_online(client: &ApiClient, node: &NodeId, timeout: 
 
 #[tokio::test]
 async fn client_invalid_token() {
-    let _cluster = test_setup(&true).await;
+    let cluster = test_setup(&true).await;
 
     // Use an invalid token to make requests.
     let mut token = bearer_token();
     token.push_str("invalid");
 
-    let client = RestClient::new("https://localhost:8080", true, Some(token))
+    let client = RestClient::new(&https_url(&cluster), true, Some(token))
         .unwrap()
         .v00();
 
@@ -674,7 +684,7 @@ async fn client_invalid_token() {
 #[tokio::test]
 async fn unpublish_from_nonfrontend_node() {
     let cluster = test_setup(&true).await;
-    let client = RestClient::new("https://localhost:8080", true, Some(bearer_token()))
+    let client = RestClient::new(&https_url(&cluster), true, Some(bearer_token()))
         .unwrap()
         .v00();
 

@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use deployer_cluster::ClusterBuilder;
+use deployer_cluster::{ClusterBuilder, NvmeDisconnect};
 use stor_port::types::v0::{openapi::models, transport::VolumeId};
 
 use std::{collections::HashMap, time::Duration};
@@ -8,18 +8,6 @@ use std::{collections::HashMap, time::Duration};
 const VOLUME_SIZE: u64 = 32u64 * 1024 * 1024;
 const POOL_SIZE: u64 = 140u64 * 1024 * 1024;
 const BYTES_PER_INODE: u64 = 64u64 * 1024;
-
-struct DeviceDisconnect(nvmeadm::NvmeTarget);
-impl Drop for DeviceDisconnect {
-    fn drop(&mut self) {
-        if self.0.disconnect().is_err() {
-            std::process::Command::new(env!("SUDO"))
-                .args(["nvme", "disconnect-all"])
-                .status()
-                .unwrap();
-        }
-    }
-}
 
 /// Creates a volume and format using formatOption = bytes-per-inode.
 /// Mounts the fs onto the mount path inside csi-node container.
@@ -77,7 +65,7 @@ async fn filesystem_volume_format_options() {
         .expect("To get publish uri")
         .to_string();
 
-    let _nvme_io_subsys = DeviceDisconnect(nvmeadm::NvmeTarget::try_from(uri).unwrap());
+    let _nvme_io_subsys = NvmeDisconnect::new(&uri);
 
     let mut volume_context = HashMap::new();
     let flags = format!("-i {BYTES_PER_INODE}");

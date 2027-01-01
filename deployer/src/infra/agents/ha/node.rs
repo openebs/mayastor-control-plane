@@ -11,14 +11,20 @@ impl ComponentAction for HaNodeAgent {
     fn configure(&self, options: &StartOptions, cfg: Builder) -> Result<Builder, Error> {
         let socket = format!("-g{}:11600", cfg.next_ip_for_name("agent-ha-node")?);
         let mut binary = Binary::from_dbg("agent-ha-node")
-            .with_arg(format!("-n{}", CsiNode::name(0)).as_str())
+            .with_arg(format!("-n{}", CsiNode::name(0, options)).as_str())
             .with_arg(socket.as_str())
             // Hardcoding the csi-socket file for now as we can launch only one instance
             // of ha node agent. TODO: Map csi-node with ha-node.
-            .with_args(vec!["--csi-socket", "/var/tmp/csi-app-node-1.sock"]);
+            .with_args(vec![
+                "--csi-socket",
+                &CsiNode::socket(&CsiNode::name(0, options), options),
+            ]);
         if !options.no_grpc_tls {
             binary = binary.with_arg("--grpc-auto-tls");
         }
+        // The scheme is that of the default address.
+        let cluster_agent = format!("https://{}:11500", options.host("agent-ha-cluster"));
+        binary = binary.with_args(vec!["--cluster-agent", &cluster_agent]);
         let mut spec = ContainerSpec::from_binary("agent-ha-node", options.fips_env(binary))
             .with_bypass_default_mounts(true)
             .with_bind("/var/tmp", "/var/tmp")
@@ -33,12 +39,12 @@ impl ComponentAction for HaNodeAgent {
             }
         }
         if cfg.container_exists("jaeger") {
-            let jaeger_config = format!("jaeger.{}", cfg.get_name());
+            let jaeger_config = options.host("jaeger");
             spec = spec.with_args(vec!["--jaeger", &jaeger_config])
         };
         if options.eventing {
-            let nats_server_url = "nats://nats:4222";
-            spec = spec.with_args(vec!["--events-url", nats_server_url]);
+            let nats_server_url = format!("nats://{}:4222", options.host("nats"));
+            spec = spec.with_args(vec!["--events-url", &nats_server_url]);
         };
 
         Ok(cfg.add_container_spec(spec))

@@ -12,6 +12,9 @@ impl ComponentAction for HaClusterAgent {
         if !options.no_grpc_tls {
             binary = binary.with_arg("--grpc-auto-tls");
         }
+        // The scheme is that of the default address.
+        let core_grpc = format!("https://{}:50051", options.host("core"));
+        binary = binary.with_args(vec!["--core-grpc", &core_grpc]);
         let mut spec = ContainerSpec::from_binary("agent-ha-cluster", options.fips_env(binary))
             .with_portmap("11500", "11500");
 
@@ -24,17 +27,17 @@ impl ComponentAction for HaClusterAgent {
             spec = spec.with_args(vec!["--fast-requeue", period.to_string().as_str()]);
         }
 
-        let etcd = format!("etcd.{}:2379", options.cluster_label.name());
+        let etcd = format!("{}:2379", options.host("etcd"));
         spec = spec.with_args(vec!["--store", &etcd]);
 
         if cfg.container_exists("jaeger") {
-            let jaeger_config = format!("jaeger.{}", cfg.get_name());
+            let jaeger_config = options.host("jaeger");
             spec = spec.with_args(vec!["--jaeger", &jaeger_config])
         };
 
         if options.eventing {
-            let nats_server_url = "nats://nats:4222";
-            spec = spec.with_args(vec!["--events-url", nats_server_url]);
+            let nats_server_url = format!("nats://{}:4222", options.host("nats"));
+            spec = spec.with_args(vec!["--events-url", &nats_server_url]);
         };
 
         Ok(cfg.add_container_spec(spec))

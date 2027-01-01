@@ -23,6 +23,7 @@ grpc = { workspace = true }
 tonic = { workspace = true }
 tower = { workspace = true, features = ["timeout", "util"] }
 hyper-util = { workspace = true }
+shutdown_hooks = { workspace = true }
 # Tracing
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

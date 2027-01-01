@@ -1,5 +1,6 @@
 pub mod lvm;
 pub mod rest_client;
+mod slot;
 
 use composer::{Builder, ComposeTest};
 use deployer_lib::{
@@ -14,7 +15,7 @@ use stor_port::{transport_api::TimeoutOptions, types::v0::transport};
 
 pub use composer::ImagePullPolicy;
 pub use csi_driver::node::internal::*;
-use deployer_lib::infra::{grpc_mtls::GrpcMtls, CsiNode};
+use deployer_lib::infra::{grpc_mtls::GrpcMtls, CsiController, CsiNode};
 pub use etcd_client;
 use etcd_client::DeleteOptions;
 use grpc::{
@@ -33,13 +34,14 @@ use rpc::{
     csi::{CreateSnapshotResponse, NodeStageVolumeResponse, NodeUnstageVolumeResponse},
     io_engine::RpcHandle,
 };
+use slot::ClusterSlot;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     convert::{TryFrom, TryInto},
     net::SocketAddr,
     ops::Deref,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use stor_port::{
@@ -85,18 +87,52 @@ pub fn default_options() -> StartOptions {
         .with_jaeger(true)
         .with_io_engines(1)
         .with_show_info(true)
-        .with_build_all(!matches!(std::env::var("CI").as_deref(), Ok("1")))
+        .with_build_all(build_bins())
         .with_env_tags(vec!["CARGO_PKG_NAME"])
+}
+
+/// Whether to build the binaries before starting each cluster, so they're never out of date.
+/// Not needed on the CI, or by test.sh, as they're already built before running the tests.
+fn build_bins() -> bool {
+    let is = |key, value| std::env::var(key).is_ok_and(|v| v == value);
+    !is("CI", "1") && !is("CLUSTER_BUILD_BINS", "0")
 }
 
 /// Cluster with the composer, the rest client and the jaeger pipeline
 #[allow(unused)]
 pub struct Cluster {
+    /// Dropped before the composer, as it sends the last traces to its jaeger.
+    trace_flush: Option<TraceFlush>,
     composer: Arc<ComposeTestNt>,
     rest_client: rest_client::RestClient,
     grpc_client: Option<CoreClient>,
     trace_guard: Arc<DefaultGuard>,
     builder: ClusterBuilder,
+}
+
+/// Sends the pending traces and shuts down the exporter, on drop.
+struct TraceFlush(SdkTracerProvider);
+impl TraceFlush {
+    /// The runtime for the exporter. It can't be the test's, which is blocked during drop, or
+    /// we'd be waiting for traces which can't be sent, until timing out.
+    fn runtime() -> &'static tokio::runtime::Runtime {
+        static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("trace-exporter")
+                .enable_all()
+                .build()
+                .expect("to build the runtime for the trace exporter")
+        });
+        &RUNTIME
+    }
+}
+impl Drop for TraceFlush {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.shutdown_with_timeout(Duration::from_secs(1)) {
+            tracing::warn!(%error, "Failed to send the last traces");
+        }
+    }
 }
 
 /// The object store a cluster was started with: where it is, and who to be to it.
@@ -127,7 +163,7 @@ impl Cluster {
     /// values are the deployer's own, so a test does not carry a second copy of them.
     pub fn s3(&self) -> S3Access {
         S3Access {
-            endpoint: format!("http://localhost:{}", deployer_lib::infra::s3::S3_HOST_PORT),
+            endpoint: deployer_lib::infra::s3::host_endpoint(&self.composer),
             region: deployer_lib::infra::s3::S3_REGION.to_string(),
             bucket: deployer_lib::infra::s3::S3_BUCKET.to_string(),
             access_key_id: deployer_lib::infra::s3::S3_ACCESS_KEY_ID.to_string(),
@@ -491,12 +527,17 @@ impl Cluster {
     pub async fn csi_controller_client(&self) -> Result<CsiControllerClient, Error> {
         let endpoint = tonic::transport::Endpoint::try_from("http://[::]")?
             .connect_timeout(Duration::from_millis(100));
+        let socket = CsiController::socket(&self.builder.opts);
         let channel = loop {
+            let socket = socket.clone();
             match endpoint
-                .connect_with_connector(service_fn(|_: Uri| async {
-                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
-                        UnixStream::connect(CSI_SOCKET).await?,
-                    ))
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let socket = socket.clone();
+                    async move {
+                        Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                            UnixStream::connect(socket).await?,
+                        ))
+                    }
                 }))
                 .await
             {
@@ -551,9 +592,14 @@ impl Cluster {
         Ok(())
     }
 
+    /// The etcd endpoint, as reachable from the host.
+    pub fn etcd_endpoint(&self) -> String {
+        format!("{}:2379", self.composer.host_addr("etcd"))
+    }
+
     /// remove etcd store lock for `name` instance
     pub async fn remove_store_lock(&self, name: ControlPlaneService) {
-        let mut store = etcd_client::Client::connect(["[::]:2379"], None)
+        let mut store = etcd_client::Client::connect([self.etcd_endpoint()], None)
             .await
             .expect("To connect to etcd.");
         store
@@ -576,7 +622,8 @@ impl Cluster {
 
     /// FIO taskset affinity for non/io-engine cores.
     pub fn fio_taskset(&self) -> String {
-        format!("{}", self.builder.opts.io_engines)
+        let opts = &self.builder.opts;
+        format!("{}", opts.first_core() + opts.io_engines)
     }
 
     /// The io-engine node nqn for `index`.
@@ -586,7 +633,7 @@ impl Cluster {
 
     /// The node id for `index`.
     pub fn csi_node(&self, index: u32) -> transport::NodeId {
-        CsiNode::name(index).into()
+        CsiNode::name(index, &self.builder.opts).into()
     }
 
     /// The container name for `index`.
@@ -596,7 +643,7 @@ impl Cluster {
 
     /// node id for `index`
     pub fn csi_socket(&self, index: u32) -> String {
-        CsiNode::socket(self.csi_node(index).as_str())
+        CsiNode::socket(self.csi_node(index).as_str(), &self.builder.opts)
     }
 
     /// node ip for `index`
@@ -644,6 +691,20 @@ impl Cluster {
         self.rest_client.v0()
     }
 
+    /// A new openapi rest client v0, with its own connections.
+    /// Needed by tests which share a cluster, as the connections of [`Self::rest_v00`] are closed
+    /// along with the runtime of the test which opened them, even if in use by another test.
+    pub fn new_rest_v00(&self) -> openapi::tower::client::direct::ApiClient {
+        rest_client::RestClient::new_timeout(
+            self.rest_url().as_str(),
+            self.builder.trace,
+            self.builder.bearer_token.clone(),
+            self.builder.rest_timeout,
+        )
+        .expect("the same settings as the existing client")
+        .v0()
+    }
+
     /// Get the openapi rest url.
     pub fn rest_url(&self) -> &Url {
         self.rest_client.url()
@@ -660,7 +721,7 @@ impl Cluster {
         composer: ComposeTestNt,
     ) -> Result<Cluster, Error> {
         let rest_client = rest_client::RestClient::new_timeout(
-            "http://localhost:8081",
+            &format!("http://{}:8081", composer.host_addr("rest")),
             trace,
             bearer_token,
             timeout_rest,
@@ -708,6 +769,7 @@ impl Cluster {
         };
 
         let cluster = Cluster {
+            trace_flush: None,
             composer: Arc::new(composer),
             rest_client,
             grpc_client,
@@ -770,6 +832,19 @@ enum PoolDisk {
     Uri(String),
     Tmp(TmpDiskFile),
 }
+impl PoolDisk {
+    /// The hugepages used by the disk, in MiB: malloc disks are made of them.
+    fn hugepages_mib(&self) -> u32 {
+        match self {
+            PoolDisk::Malloc(size) => size.div_ceil(1024 * 1024) as u32,
+            PoolDisk::Uri(uri) if uri.starts_with("malloc:") => uri
+                .split(['?', '&'])
+                .find_map(|arg| arg.strip_prefix("size_mb=")?.parse().ok())
+                .unwrap_or_default(),
+            PoolDisk::Uri(_) | PoolDisk::Tmp(_) => 0,
+        }
+    }
+}
 
 /// Wrapper over a temporary "disk" file, which gets deleted on drop.
 #[derive(Clone)]
@@ -780,6 +855,7 @@ pub struct TmpDiskFile {
 /// Temporary "disk" file, which gets deleted on drop.
 #[derive(Debug)]
 pub struct TmpDiskFileInner {
+    file: String,
     path: String,
     uri: String,
     cleanup: bool,
@@ -815,6 +891,10 @@ impl TmpDiskFile {
         Arc::try_unwrap(self.inner)
     }
 }
+
+/// The names of the tmp disk files in use, by the clusters running at the same time.
+static TMP_DISKS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 impl TmpDiskFileInner {
     fn new(name: &str, size: u64) -> Self {
         let disk = Self::make_new(name);
@@ -823,17 +903,30 @@ impl TmpDiskFileInner {
         disk
     }
     fn make_new(name: &str) -> Self {
-        let (path, container) = Self::make_path(name);
+        let file = Self::claim_file(name);
+        let (path, container) = Self::make_path(&file);
         let pool_id = PoolId::new();
         Self {
+            file,
             // the io-engine is setup with a bind mount from /workspace/tmp to /host/tmp
             uri: format!("aio://{container}?blk_size=512&uuid={pool_id}"),
             path,
             cleanup: true,
         }
     }
-    fn make_path(name: &str) -> (String, String) {
-        let file = format!("io-engine-disk-{name}");
+    /// Claim a file name which is not in use: the plain one unless another cluster has it, so
+    /// we don't pollute the workspace with new files.
+    fn claim_file(name: &str) -> String {
+        let mut disks = TMP_DISKS.lock().unwrap();
+        let mut file = format!("io-engine-disk-{name}");
+        let mut index = 0;
+        while !disks.insert(file.clone()) {
+            index += 1;
+            file = format!("io-engine-disk-{name}-{index}");
+        }
+        file
+    }
+    fn make_path(file: &str) -> (String, String) {
         let host_tmp = deployer_lib::host_tmp().expect("workspace error");
         (format!("{host_tmp}/{file}"), format!("/host/tmp/{file}"))
     }
@@ -855,6 +948,7 @@ impl Drop for TmpDiskFileInner {
         if self.cleanup {
             std::fs::remove_file(&self.path).expect("to unlink the tmp file");
         }
+        TMP_DISKS.lock().unwrap().remove(&self.file);
     }
 }
 
@@ -868,6 +962,7 @@ pub struct ClusterBuilder {
     bearer_token: Option<String>,
     rest_timeout: std::time::Duration,
     grpc_timeout: TimeoutOptions,
+    exclusive: bool,
 }
 
 #[derive(Default)]
@@ -898,6 +993,7 @@ impl ClusterBuilder {
             bearer_token: None,
             rest_timeout: Duration::from_secs(5),
             grpc_timeout: grpc_timeout_opts(),
+            exclusive: false,
         }
         .with_default_tracing()
     }
@@ -1242,20 +1338,48 @@ impl ClusterBuilder {
     where
         F: Fn(Builder) -> Builder,
     {
-        let (components, composer) = self.build_prepare()?;
+        let (components, composer, slot) = self.build_prepare().await?;
         let composer = set(composer);
-        let mut cluster = self.new_cluster(components, composer).await?;
+        let mut cluster = self.new_cluster(components, composer, slot).await?;
         cluster.builder = self;
         Ok(cluster)
     }
-    /// Build into the resulting Cluster.
+    /// Don't run alongside any other cluster.
+    /// For tests which act on resources shared by all clusters, ex: all of the host's nvme devices.
+    #[must_use]
+    pub fn with_exclusive(mut self) -> Self {
+        self.exclusive = true;
+        self
+    }
+    /// Build into the resulting Cluster, once there's a free slot for it.
     pub async fn build(mut self) -> Result<Cluster, Error> {
-        let (components, composer) = self.build_prepare()?;
-        let mut cluster = self.new_cluster(components, composer).await?;
+        let (components, composer, slot) = self.build_prepare().await?;
+        let mut cluster = self.new_cluster(components, composer, slot).await?;
         cluster.builder = self;
         Ok(cluster)
     }
-    fn build_prepare(&self) -> Result<(Components, Builder), Error> {
+    /// Wait for a slot and prepare the cluster to run on it.
+    async fn build_prepare(&mut self) -> Result<(Components, Builder, ClusterSlot), Error> {
+        let io_engines = self.opts.io_engines + self.opts.idle_io_engines;
+        let needs = if self.exclusive || self.opts.needs_all_cores() {
+            slot::Needs::Exclusive
+        } else if self.opts.needs_host() {
+            slot::Needs::FirstSlot
+        } else {
+            slot::Needs::AnySlot
+        };
+        // If the pools aren't set up through us then the test creates its own.
+        let mut pools = self.pools.values().flatten().peekable();
+        let malloc_pools = pools
+            .peek()
+            .is_some()
+            .then(|| pools.map(PoolDisk::hugepages_mib).sum());
+        let hugepages = slot::cluster_hugepages_mib(io_engines, malloc_pools);
+        let slot = ClusterSlot::acquire(needs, hugepages).await;
+        if let Some(slot) = slot.index() {
+            self.opts = self.opts.clone().with_cluster_slot(slot);
+        }
+
         // Ensure that the composer is initialised with the correct root path.
         composer::initialize(
             std::path::Path::new(std::env!("WORKSPACE_ROOT"))
@@ -1263,8 +1387,11 @@ impl ClusterBuilder {
                 .unwrap(),
         );
         let components = Components::new(self.opts.clone());
-        let composer = Builder::new()
-            .name(&self.opts.cluster_label.name())
+        let composer = Builder::new().name(&self.opts.cluster_label.name());
+        // The container ips are assigned as they're added, so the network must be set first.
+        let composer = self
+            .opts
+            .configure_slot(composer)?
             .configure(components.clone())?
             .with_base_image(self.opts.base_image.clone())
             .autorun(false)
@@ -1272,13 +1399,14 @@ impl ClusterBuilder {
             // test script will clean up containers if ran on CI/CD
             .with_clean_on_panic(false)
             .with_logs(true);
-        Ok((components, composer))
+        Ok((components, composer, slot))
     }
 
     async fn new_cluster(
         &mut self,
         components: Components,
         compose_builder: Builder,
+        slot: ClusterSlot,
     ) -> Result<Cluster, Error> {
         let subscriber = Registry::default()
             // todo: add env filter as an optional layer
@@ -1286,6 +1414,7 @@ impl ClusterBuilder {
             .with(tracing_subscriber::fmt::layer());
 
         let mut tracing_tags = vec![];
+        let mut trace_flush = None;
         let trace_guard = Arc::new(match self.trace {
             true => {
                 tracing_tags.append(&mut default_tracing_tags(
@@ -1298,10 +1427,14 @@ impl ClusterBuilder {
                     "cluster-client".to_owned(),
                 ));
 
+                let jaeger = compose_builder
+                    .container_ip("jaeger")
+                    .map_or_else(|| "127.0.0.1".to_string(), |ip| ip.to_string());
                 global::set_text_map_propagator(TraceContextPropagator::new());
+                let _runtime = TraceFlush::runtime().enter();
                 let exporter = opentelemetry_otlp::SpanExporter::builder()
                     .with_tonic()
-                    .with_endpoint("http://127.0.0.1:4317")
+                    .with_endpoint(format!("http://{jaeger}:4317"))
                     .build()
                     .expect("Should be able to initialise the exporter");
                 let provider = SdkTracerProvider::builder()
@@ -1313,6 +1446,7 @@ impl ClusterBuilder {
                     )
                     .build();
                 global::set_tracer_provider(provider.clone());
+                trace_flush = Some(TraceFlush(provider.clone()));
                 let tracer = provider.tracer("tracing-otel-subscriber");
                 let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
                 tracing::subscriber::set_default(subscriber.with(telemetry))
@@ -1320,9 +1454,10 @@ impl ClusterBuilder {
             false => tracing::subscriber::set_default(subscriber),
         });
 
-        let composer = ComposeTestNt::new(compose_builder).await?;
+        let mut composer = ComposeTestNt::new(compose_builder).await?;
+        composer.set_guard(slot);
 
-        let cluster = Cluster::new(
+        let mut cluster = Cluster::new(
             self.trace,
             trace_guard,
             self.rest_timeout,
@@ -1332,12 +1467,13 @@ impl ClusterBuilder {
             composer,
         )
         .await?;
+        cluster.trace_flush = trace_flush;
 
         if self.opts.show_info {
             for container in cluster.composer.list_cluster_containers().await? {
                 let networks = container.network_settings.unwrap().networks.unwrap();
                 let ip = networks
-                    .get(&self.opts.cluster_label.name())
+                    .get(cluster.composer.network_name())
                     .unwrap()
                     .ip_address
                     .clone();
@@ -1698,13 +1834,36 @@ impl CsiNodeClient {
         };
         let response = self.csi.node_unpublish_volume(request).await?;
 
-        std::fs::remove_dir_all("/var/tmp/target/mount")?;
-
         Ok(response.into_inner())
     }
 }
 
-const CSI_SOCKET: &str = "/var/tmp/csi-controller.sock";
+/// Disconnects the host from the given volume target on drop.
+/// Other targets are left alone, as they may be in use by the other clusters.
+pub struct NvmeDisconnect {
+    nqn: String,
+}
+impl NvmeDisconnect {
+    /// Disconnect from the target with the given device uri, on drop.
+    pub fn new(device_uri: &str) -> Self {
+        let uri = Url::parse(device_uri).expect("a valid device uri");
+        Self {
+            nqn: uri.path().trim_start_matches('/').to_string(),
+        }
+    }
+    /// The nqn of the target.
+    pub fn nqn(&self) -> &str {
+        &self.nqn
+    }
+}
+impl Drop for NvmeDisconnect {
+    fn drop(&mut self) {
+        // The test itself has probably disconnected already.
+        let _ = std::process::Command::new(env!("SUDO"))
+            .args(["nvme", "disconnect", "-n", &self.nqn])
+            .status();
+    }
+}
 
 /// Bundles the csi controller client.
 pub struct CsiControllerClient {

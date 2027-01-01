@@ -23,7 +23,7 @@ impl ComponentAction for DrAgent {
                 .status()?;
             build_error(&format!("the {CONTAINER} agent"), status.code())?;
         }
-        let etcd = format!("etcd.{}:2379", options.cluster_label.name());
+        let etcd = format!("{}:2379", options.host("etcd"));
         let mut binary = Binary::from_dbg(CONTAINER)
             .with_args(vec!["-g", &format!("[::]:{GRPC_PORT}")])
             // The pair is the dr agent's own resource, so it holds its own connection to
@@ -33,7 +33,10 @@ impl ComponentAction for DrAgent {
         // Core answers whether a volume exists. Its client picks TLS from the scheme, so
         // the scheme has to match how core was started.
         let scheme = if options.no_grpc_tls { "http" } else { "https" };
-        binary = binary.with_args(vec!["--core-grpc", &format!("{scheme}://core:50051")]);
+        binary = binary.with_args(vec![
+            "--core-grpc",
+            &format!("{scheme}://{}:50051", options.host("core")),
+        ]);
 
         if let Some(timeout) = &options.store_timeout {
             binary = binary.with_args(vec!["--store-timeout", &timeout.to_string()]);
@@ -56,7 +59,7 @@ impl ComponentAction for DrAgent {
         }
 
         if cfg.container_exists("jaeger") {
-            let jaeger = format!("jaeger.{}", cfg.get_name());
+            let jaeger = options.host("jaeger");
             binary = binary.with_args(vec!["--jaeger", &jaeger]);
         }
 

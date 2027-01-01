@@ -90,7 +90,7 @@ async fn watch() {
     let watches = client.get_watch_volume(&volume.spec().uuid).await.unwrap();
     assert!(watches.is_empty());
 
-    let mut store = Etcd::new("0.0.0.0:2379")
+    let mut store = Etcd::new(&cluster.etcd_endpoint())
         .await
         .expect("Failed to connect to etcd.");
 
