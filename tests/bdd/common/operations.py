@@ -33,8 +33,17 @@ class Pool(object):
                 Pool.__pools_api().del_pool(pool.id)
             except NotFoundException:
                 pass
-            except openapi.exceptions.ApiException:
+            except ApiException as error:
                 all_deleted = False
+                if error.status in (
+                    http.HTTPStatus.CONFLICT,
+                    http.HTTPStatus.PRECONDITION_FAILED,
+                ):
+                    # Core may still report a stopped or paused io-engine as online.
+                    host = pool.spec or pool.state
+                    if host and Docker.container_status(host.node) != "running":
+                        Docker.restart_container(host.node)
+                        wait_node_online(host.node)
         return all_deleted
 
     @staticmethod
