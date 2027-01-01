@@ -15,6 +15,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CI: 1
+  RUST_TEST_THREADS: 2
 
 jobs:
   int-tests:
@@ -77,7 +78,7 @@ jobs:
 
       - name: Setup Test Pre-Requisites
         run: |
-          sudo ./utils/dependencies/scripts/prereq.sh --nvme-tcp --hugepages 2560
+          sudo ./utils/dependencies/scripts/prereq.sh --nvme-tcp --hugepages 6144
           # Check if nvme config is valid, otherwise apply it
           sudo ./utils/dependencies/scripts/nvme-conf.sh --check --apply --overwrite
           # On the arm runners we have:
