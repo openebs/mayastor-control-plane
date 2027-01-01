@@ -12,7 +12,7 @@ macro_rules! ws_path {
 }
 const RWX_VM: &str = ws_path!("/deployer/misc/rwx-vm");
 const RWX_VM_QC: &str = ws_path!("/deployer/misc/rwx-vm/nixos.qcow2");
-const RWX_VM_NIX: &str = ws_path!("/deployer/misc/rwx-vm/csi-node-2.nix");
+const RWX_VM_BUILD: &str = ws_path!("/deployer/misc/rwx-vm/build.sh");
 /// Directory where the CI report collects artifacts (see scripts/ci-report.sh).
 /// Logs are dropped here (as `*.txt`) so they get bundled into ci-report.tar.gz.
 const CI_REPORT_DIR: &str = ws_path!("/ci-report");
@@ -20,14 +20,6 @@ const CI_REPORT_DIR: &str = ws_path!("/ci-report");
 const RWX_VM_LOG: &str = ws_path!("/ci-report/rwx-vm-console.txt");
 /// Log of the nix build of the VM image. Useful to debug build failures on CI.
 const RWX_VM_BUILD_LOG: &str = ws_path!("/ci-report/rwx-vm-nix-build.txt");
-
-fn is_nixos() -> bool {
-    // todo: any advantage is using nixos-rebuild?
-    match std::fs::read_to_string("/etc/os-release") {
-        Ok(contents) => contents.contains("ID=nixos"),
-        Err(_) => false,
-    }
-}
 
 #[async_trait]
 impl ComponentAction for RwxVm {
@@ -38,33 +30,11 @@ impl ComponentAction for RwxVm {
 
         std::fs::create_dir_all(CI_REPORT_DIR)?;
         let build_log = std::fs::File::create(RWX_VM_BUILD_LOG)?;
-        let status = if is_nixos() {
-            std::process::Command::new("nixos-rebuild")
-                .arg("build-vm")
-                .arg("-I")
-                .arg(format!("nixos-config={RWX_VM_NIX}"))
-                .current_dir(RWX_VM)
-                .env("WORKSPACE_ROOT", ws_path!())
-                .stdout(build_log.try_clone()?)
-                .stderr(build_log)
-                .status()?
-        } else {
-            std::process::Command::new("nix")
-                .arg("build")
-                .arg("-f")
-                .arg("<nixpkgs/nixos>")
-                .arg("-I")
-                .arg(format!("nixos-config={RWX_VM_NIX}"))
-                .arg("config.system.build.vm")
-                .arg("--extra-experimental-features")
-                .arg("nix-command")
-                .arg("--out-link")
-                .arg(format!("{RWX_VM}/result"))
-                .env("WORKSPACE_ROOT", ws_path!())
-                .stdout(build_log.try_clone()?)
-                .stderr(build_log)
-                .status()?
-        };
+        // This waits for the build if it was already started by something else, ex: the CI.
+        let status = std::process::Command::new(RWX_VM_BUILD)
+            .stdout(build_log.try_clone()?)
+            .stderr(build_log)
+            .status()?;
         if !status.success() {
             return Err(std::io::Error::other(format!(
                 "Failed to build the rwx vm: {status:?}; see {RWX_VM_BUILD_LOG}"
