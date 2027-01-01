@@ -34,7 +34,7 @@ impl ComponentAction for Nats {
             cfg.start("nats").await?;
         }
         if options.eventing || cfg.container_exists("nats").await {
-            let _ = message_bus_init("localhost:4222", Some(1)).await;
+            let _ = message_bus_init(&format!("{}:4222", cfg.host_addr("nats")), Some(1)).await;
         }
         Ok(())
     }
@@ -44,7 +44,7 @@ impl ComponentAction for Nats {
         cfg: &crate::ComposeTestNt,
     ) -> Result<(), Error> {
         if options.eventing || cfg.container_exists("nats").await {
-            let _ = message_bus_init("localhost:4222", Some(1)).await;
+            let _ = message_bus_init(&format!("{}:4222", cfg.host_addr("nats")), Some(1)).await;
         }
         Ok(())
     }

@@ -28,7 +28,7 @@ impl ComponentAction for CoreAgent {
             }
         }
 
-        let etcd = format!("etcd.{}:2379", options.cluster_label.name());
+        let etcd = format!("{}:2379", options.host("etcd"));
         binary = binary.with_args(vec!["--store", &etcd]);
         if let Some(cache_period) = &options.cache_period {
             binary = binary.with_args(vec!["-c", &cache_period.to_string()]);
@@ -64,12 +64,12 @@ impl ComponentAction for CoreAgent {
             binary = binary.with_args(vec!["--faulted-child-wait-period", &twait.to_string()]);
         }
         if cfg.container_exists("jaeger") {
-            let jaeger_config = format!("jaeger.{}", cfg.get_name());
+            let jaeger_config = options.host("jaeger");
             binary = binary.with_args(vec!["--jaeger", &jaeger_config]);
         }
         if options.eventing {
-            let nats_server_url = "nats://nats:4222";
-            binary = binary.with_args(vec!["--events-url", nats_server_url]);
+            let nats_server_url = format!("nats://{}:4222", options.host("nats"));
+            binary = binary.with_args(vec!["--events-url", &nats_server_url]);
         }
         if let Some(size) = &options.otel_max_batch_size {
             binary = binary.with_env("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", size);

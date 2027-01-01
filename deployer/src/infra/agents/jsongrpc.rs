@@ -28,7 +28,7 @@ impl ComponentAction for JsonGrpcAgent {
         // so the scheme must match how the core server was started, otherwise the client and
         // server disagree on TLS (e.g. "received corrupt message of type InvalidContentType").
         let grpc_scheme = if options.no_grpc_tls { "http" } else { "https" };
-        let core_grpc = format!("{grpc_scheme}://core:50051/");
+        let core_grpc = format!("{grpc_scheme}://{}:50051/", options.host("core"));
         binary = binary.with_args(vec!["--core-grpc", &core_grpc]);
 
         if !options.no_grpc_tls {

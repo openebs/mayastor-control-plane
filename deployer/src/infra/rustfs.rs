@@ -63,26 +63,27 @@ impl ComponentAction for Rustfs {
     async fn wait_on(
         &self,
         options: &StartOptions,
-        _cfg: &crate::ComposeTestNt,
+        cfg: &crate::ComposeTestNt,
     ) -> Result<(), Error> {
         if !options.rustfs_enabled() {
             return Ok(());
         }
-        Components::wait_url(&format!("http://localhost:{S3_HOST_PORT}/")).await?;
+        let addr = format!("{}:{S3_PORT}", cfg.host_addr(CONTAINER));
+        Components::wait_url(&format!("http://{addr}/")).await?;
 
         // Create the bucket, so that the S3 CLIs work against this instance with no manual
         // setup: see the `RC_HOST_local` variable in `nix/shells/test.nix`.
-        create_default_bucket().await
+        create_default_bucket(&addr).await
     }
 }
 
 /// Creates an [`S3_BUCKET`] by running `rc`, RustFS's own cli client.
-async fn create_default_bucket() -> Result<(), Error> {
+async fn create_default_bucket(addr: &str) -> Result<(), Error> {
     let output = tokio::process::Command::new("rc")
         .args(["bucket", "create", &rc_path("")])
         // Supplied explicitly rather than inherited, so this depends on neither the
         // caller's environment nor any alias they have configured for themselves.
-        .env(format!("RC_HOST_{RC_ALIAS}"), rc_host())
+        .env(format!("RC_HOST_{RC_ALIAS}"), rc_host(addr))
         .output()
         .await?;
 

@@ -61,10 +61,10 @@ async fn events() {
     let volume_api = api_client.volumes_api();
     let nexus_client = cluster.grpc_client().nexus();
 
-    let mut events_mbus_subscription =
-        timeout(Duration::from_millis(20), mbus_init("localhost:4222"))
-            .await
-            .unwrap();
+    let nats = format!("{}:4222", cluster.composer().container_ip("nats"));
+    let mut events_mbus_subscription = timeout(Duration::from_millis(20), mbus_init(&nats))
+        .await
+        .unwrap();
 
     for _ in 0..3 {
         pool_creation_event_test(&mut events_mbus_subscription).await;

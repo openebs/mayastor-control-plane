@@ -232,7 +232,7 @@ async fn nexus_persistence_test_iteration(
         .await
         .unwrap();
 
-    let mut store = Etcd::new("0.0.0.0:2379")
+    let mut store = Etcd::new(&cluster.etcd_endpoint())
         .await
         .expect("Failed to connect to etcd.");
     let (mut nexus_info, _mod_rev): (NexusInfo, i64) = store

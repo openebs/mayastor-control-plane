@@ -9,6 +9,16 @@ use std::{collections::HashMap, convert::TryInto, fmt::Write, str::FromStr, time
 pub(crate) use utils::tracing_telemetry::KeyValue;
 
 const TEST_LABEL_PREFIX: &str = "io.composer.test";
+/// The network shared by the clusters which run on slots.
+pub const SLOTS_NETWORK: &str = "clusters";
+/// How many cores are set aside for each of the clusters which run on slots.
+const SLOT_CORES: u32 = 4;
+
+/// How many slots have their own cores on this system.
+pub fn max_slots() -> u32 {
+    let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u32);
+    1.max(cpus / SLOT_CORES)
+}
 
 /// docker network label:
 /// $prefix.name = $name
@@ -312,6 +322,11 @@ pub struct StartOptions {
     /// different networks.
     #[clap(short, long, default_value = DEFAULT_CLUSTER_LABEL)]
     pub cluster_label: ClusterLabel,
+
+    /// The slot of the cluster, which allows clusters to run at the same time: see
+    /// [`Self::with_cluster_slot`].
+    #[clap(skip)]
+    pub(crate) cluster_slot: Option<u32>,
 
     /// Uid of the cluster.
     /// By default the agents will determine this value themselves.
@@ -765,6 +780,18 @@ impl StartOptions {
         self.cluster_label = format!(".{cluster_name}").parse().unwrap();
         self
     }
+    /// Run the cluster in the given slot, so it can run at the same time as the clusters in
+    /// other slots. They share the network, where each has its own ips, and their containers
+    /// are prefixed by the name of their cluster, ex: c1_core and c2_core.
+    /// Only the ports of slot 0 are published on the host: the containers of the others are
+    /// only reached through their own address.
+    /// Clusters which [`Self::needs_host`] can only run on slot 0.
+    #[must_use]
+    pub fn with_cluster_slot(mut self, slot: u32) -> Self {
+        self.cluster_slot = Some(slot);
+        self.cluster_label.name = format!("c{}", slot + 1);
+        self
+    }
     #[must_use]
     pub fn with_base_image(mut self, base_image: impl Into<Option<String>>) -> Self {
         self.base_image = base_image.into();
@@ -901,6 +928,91 @@ impl StartOptions {
     /// one - a relationship is mediated entirely by a store.
     pub fn rustfs_enabled(&self) -> bool {
         self.rustfs || self.dr
+    }
+
+    /// The name of the cluster, if it's running on a slot.
+    pub(crate) fn slot_name(&self) -> Option<String> {
+        self.cluster_slot.map(|_| self.cluster_label.name())
+    }
+
+    /// The prefix for the names of the containers in docker.
+    fn container_prefix(&self) -> String {
+        self.slot_name()
+            .map(|name| format!("{name}_"))
+            .unwrap_or_default()
+    }
+
+    /// The hostname of a container, as seen by the other containers.
+    pub(crate) fn host(&self, container: &str) -> String {
+        format!("{}{container}", self.container_prefix())
+    }
+
+    /// The first of the cores set aside for the cluster, starting with the io-engines'.
+    pub fn first_core(&self) -> u32 {
+        self.cluster_slot.unwrap_or(0) * SLOT_CORES
+    }
+
+    /// How many cores the cluster is pinned to: the io-engines' and fio's.
+    fn pinned_cores(&self) -> u32 {
+        let cores = 1.max(self.io_engine_cores);
+        let io_engines = match self.io_engine_isolate {
+            true => (self.io_engines + self.idle_io_engines) * cores,
+            false => cores,
+        };
+        match self.fio_spdk || self.csi_node {
+            // fio's is always the one after as many cores as there are io-engines
+            true => io_engines.max(self.io_engines + 1),
+            false => io_engines,
+        }
+    }
+
+    /// The path, on the host, of the socket for the given csi component.
+    pub fn csi_socket(&self, name: &str) -> String {
+        format!("/var/tmp/csi-{}.sock", self.host(name))
+    }
+
+    /// Whether the cluster can only run on slot 0, as it relies on the host resources used by
+    /// the regular cluster, ex: the rwx vm reaches the agents through their published ports.
+    pub fn needs_host(&self) -> bool {
+        self.rwx_vm
+            || self.persistent_etcd
+            || self.agents.iter().any(|agent| {
+                matches!(
+                    agent,
+                    ControlPlaneAgent::HaNodeAgent(_) | ControlPlaneAgent::HaClusterAgent(_)
+                )
+            })
+    }
+
+    /// Whether the cluster can't run at the same time as others, as it's pinned to more cores
+    /// than those which are set aside for it.
+    pub fn needs_all_cores(&self) -> bool {
+        self.pinned_cores() > SLOT_CORES
+    }
+
+    /// The path, on the host, of the machine's uuid for the cluster.
+    /// The nodes of the clusters running on slots have different names, see [`CsiNode::name`],
+    /// and the kernel only allows an nvme host id to be used with a single name.
+    pub(crate) fn product_uuid(&self) -> Result<String, Error> {
+        let (Some(slot @ 1..), Some(name)) = (self.cluster_slot, self.slot_name()) else {
+            return Ok(infra::PRODUCT_UUID.to_string());
+        };
+        let dir = format!("{}/{name}", host_tmp()?);
+        std::fs::create_dir_all(&dir)?;
+        let path = format!("{dir}/product_uuid");
+        std::fs::write(&path, format!("5107c1a5-0000-4000-8000-{slot:012}\n"))?;
+        Ok(path)
+    }
+
+    /// Setup the composer for the cluster's slot.
+    pub fn configure_slot(&self, cfg: Builder) -> Result<Builder, Error> {
+        let Some(slot) = self.cluster_slot else {
+            return Ok(cfg);
+        };
+        Ok(cfg
+            .with_shared_network(SLOTS_NETWORK, &format!("10.1.{slot}.0/24"))?
+            .with_container_prefix(&self.container_prefix())
+            .with_publish_ports(slot == 0))
     }
 
     pub async fn start(&self) -> Result<ComposeTestNt, Error> {
@@ -1121,6 +1233,8 @@ pub struct ComposeTestNt {
     composer: composer::ComposeTest,
     name: String,
     shutdown_order: Vec<Vec<String>>,
+    /// Dropped after the containers are removed.
+    guard: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 impl ComposeTestNt {
     /// Create a new instance of the ComposeTestNt wrapper.
@@ -1144,7 +1258,21 @@ impl ComposeTestNt {
             composer,
             name,
             shutdown_order: vec![],
+            guard: None,
         })
+    }
+    /// Hold on to the guard until the containers are removed.
+    pub fn set_guard(&mut self, guard: impl std::any::Any + Send + Sync) {
+        self.guard = Some(Box::new(guard));
+    }
+    /// The address where the host reaches the given container.
+    /// This is its own address, as its ports might not be published on the host, unless it's
+    /// not one of ours, ex: when extending a running cluster.
+    pub fn host_addr(&self, name: &str) -> String {
+        match self.composer.containers().contains_key(name) {
+            true => self.composer.container_ip(name),
+            false => "localhost".to_string(),
+        }
     }
     /// Output logs on drop if there was a panic.
     pub fn logs_on_panic(&self) -> bool {
@@ -1241,12 +1369,12 @@ impl ComposeTestNt {
             let err = out.try_clone()?;
             Ok((out, err))
         };
-        for name in self.composer.containers().keys() {
+        for (name, (id, _)) in self.composer.containers() {
             let Ok((out, err)) = output(&dir.join(format!("{name}.txt"))) else {
                 continue;
             };
             std::process::Command::new("docker")
-                .args(["logs", name.as_str()])
+                .args(["logs", id.as_str()])
                 .stdout(out)
                 .stderr(err)
                 .status()
@@ -1287,7 +1415,7 @@ impl Drop for ComposeTestNt {
 
         if self.clean() && (!std::thread::panicking() || self.clean_on_panic()) {
             let containers = self.composer.containers();
-            let container_names = containers.keys().map(|k| k.as_str());
+            let container_ids = containers.values().map(|(id, _)| id.as_str());
 
             // todo: shutdown order not in-place at the moment
             if !self.shutdown_order.is_empty() {
@@ -1312,19 +1440,21 @@ impl Drop for ComposeTestNt {
                 // Kill with SIGTERM to allow for some cleanup
                 let cmd = vec!["kill", "-s", "term"]
                     .into_iter()
-                    .chain(container_names.clone());
+                    .chain(container_ids.clone());
                 Command::new("docker").args(cmd).output().unwrap();
             }
 
             // Remove (killing with force if not already stopped)
-            let cmd = vec!["rm", "-vf"].into_iter().chain(container_names.clone());
+            let cmd = vec!["rm", "-vf"].into_iter().chain(container_ids.clone());
             Command::new("docker").args(cmd).output().unwrap();
 
             // Finally remove the network, leaving no traces of our composer
-            Command::new("docker")
-                .args(["network", "rm", self.name.as_str()])
-                .output()
-                .unwrap();
+            if !self.composer.is_network_shared() {
+                Command::new("docker")
+                    .args(["network", "rm", self.name.as_str()])
+                    .output()
+                    .unwrap();
+            }
         }
     }
 }

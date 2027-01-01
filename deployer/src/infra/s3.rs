@@ -37,12 +37,12 @@ pub const S3_HOST_PORT: &str = "3900";
 /// here and in `nix/shells/test.nix`.
 pub(crate) const RC_ALIAS: &str = "local";
 
-/// The `RC_HOST_<alias>` value naming the store, its credentials inline.
+/// The `RC_HOST_<alias>` value naming the store at `addr`, its credentials inline.
 ///
 /// Safe to build by formatting because the key and secret are fixed above and contain no
 /// characters that would need escaping in a URL.
-pub(crate) fn rc_host() -> String {
-    format!("http://{S3_ACCESS_KEY_ID}:{S3_SECRET_ACCESS_KEY}@localhost:{S3_HOST_PORT}")
+pub(crate) fn rc_host(addr: &str) -> String {
+    format!("http://{S3_ACCESS_KEY_ID}:{S3_SECRET_ACCESS_KEY}@{addr}")
 }
 
 /// A `<alias>/<bucket>[/key]` path for `rc`.
@@ -50,14 +50,22 @@ pub(crate) fn rc_path(suffix: &str) -> String {
     format!("{RC_ALIAS}/{S3_BUCKET}{suffix}")
 }
 
+/// Endpoint of the object store, as reachable from the host.
+pub fn host_endpoint(cfg: &crate::ComposeTestNt) -> String {
+    format!(
+        "http://{}:{}",
+        cfg.host_addr(super::rustfs::CONTAINER),
+        super::rustfs::S3_PORT
+    )
+}
+
 /// Endpoint of the object store, as reachable *from another container* on the same compose
 /// network, or [`None`] if no store was enabled.
 pub fn s3_endpoint(options: &StartOptions) -> Option<String> {
     options.rustfs_enabled().then(|| {
         format!(
-            "http://{}.{}:{}",
-            super::rustfs::CONTAINER,
-            options.cluster_label.name(),
+            "http://{}:{}",
+            options.host(super::rustfs::CONTAINER),
             super::rustfs::S3_PORT
         )
     })

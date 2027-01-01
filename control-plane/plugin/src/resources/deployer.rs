@@ -65,6 +65,9 @@ async fn setup() {
 }
 
 async fn cluster() -> std::sync::Arc<Cluster> {
+    // The cluster is shared by all tests, so only the first one sets it up.
+    static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _setup = SETUP.lock().await;
     if CLUSTER.get().is_none() {
         setup().await;
         extern "C" fn cleanup_cluster() {
@@ -91,7 +94,7 @@ async fn cluster() -> std::sync::Arc<Cluster> {
 async fn get_volumes() {
     let volumes = cluster()
         .await
-        .rest_v00()
+        .new_rest_v00()
         .volumes_api()
         .get_volumes(0, None, None)
         .await
@@ -114,7 +117,7 @@ async fn get_volumes_paginated() {
     for uuid in volume_uuids[1..=2].iter() {
         cluster()
             .await
-            .rest_v00()
+            .new_rest_v00()
             .volumes_api()
             .put_volume(
                 &Uuid::parse_str(uuid).unwrap(),
@@ -138,7 +141,7 @@ async fn get_volumes_paginated() {
 
     let num_volumes = cluster()
         .await
-        .rest_v00()
+        .new_rest_v00()
         .volumes_api()
         .get_volumes(0, None, None)
         .await
@@ -155,7 +158,7 @@ async fn get_volumes_paginated() {
     for uuid in volume_uuids {
         let volumes = cluster()
             .await
-            .rest_v00()
+            .new_rest_v00()
             .volumes_api()
             .get_volumes(max_entries, None, starting_token)
             .await
@@ -172,7 +175,7 @@ async fn get_volumes_paginated() {
 async fn get_volume() {
     let volume = cluster()
         .await
-        .rest_v00()
+        .new_rest_v00()
         .volumes_api()
         .get_volume(&Uuid::parse_str(VOLUME_UUID).unwrap())
         .await
@@ -193,7 +196,7 @@ async fn get_snapshots() {
 
     let test_cluster = cluster().await;
     let vol = test_cluster
-        .rest_v00()
+        .new_rest_v00()
         .volumes_api()
         .get_volume(&Uuid::parse_str(VOLUME_UUID).unwrap())
         .await
@@ -203,7 +206,7 @@ async fn get_snapshots() {
     for snapid in snap_uuids[0..=3].iter() {
         // Create four snapshots.
         test_cluster
-            .rest_v00()
+            .new_rest_v00()
             .snapshots_api()
             .put_volume_snapshot(&vol.spec.uuid, &Uuid::parse_str(snapid).unwrap())
             .await
@@ -212,7 +215,7 @@ async fn get_snapshots() {
 
     // Get all snapshots - non paginated.
     let snapshots = test_cluster
-        .rest_v00()
+        .new_rest_v00()
         .snapshots_api()
         .get_volumes_snapshots(0, None, None, Some(0))
         .await
@@ -221,7 +224,7 @@ async fn get_snapshots() {
 
     // Get all snapshots by volume id - non paginated.
     let snapshots = test_cluster
-        .rest_v00()
+        .new_rest_v00()
         .snapshots_api()
         .get_volumes_snapshots(0, None, Some(&vol.spec.uuid), Some(0))
         .await
@@ -231,7 +234,7 @@ async fn get_snapshots() {
     // Get one snapshot by snapshot id.
     let snapid = Uuid::parse_str(snap_uuids[0]).ok().unwrap();
     let snapshot = test_cluster
-        .rest_v00()
+        .new_rest_v00()
         .snapshots_api()
         .get_volumes_snapshots(0, Some(&snapid), None, Some(0))
         .await
@@ -251,7 +254,7 @@ async fn get_snapshots() {
     let mut total_listed = 0;
     while starting_token.is_some() {
         let snapshots = test_cluster
-            .rest_v00()
+            .new_rest_v00()
             .snapshots_api()
             .get_volumes_snapshots(max_entries, None, None, starting_token)
             .await
@@ -268,7 +271,7 @@ async fn get_snapshots() {
 async fn get_pools() {
     let pools = cluster()
         .await
-        .rest_v00()
+        .new_rest_v00()
         .pools_api()
         .get_pools(None)
         .await
@@ -282,7 +285,7 @@ async fn get_pools() {
 async fn get_pool() {
     let pool = cluster()
         .await
-        .rest_v00()
+        .new_rest_v00()
         .pools_api()
         .get_pool(cluster().await.pool(0, 0).as_str())
         .await
@@ -307,7 +310,7 @@ async fn get_pool_unmanaged() {
     tokio::time::sleep(Duration::from_millis((cache_period.as_millis() * 2) as u64)).await;
 
     let pool = cluster
-        .rest_v00()
+        .new_rest_v00()
         .pools_api()
         .get_pool(cluster.pool(0, 1).as_str())
         .await
@@ -321,7 +324,7 @@ async fn get_pool_unmanaged() {
 async fn get_nodes() {
     let nodes = cluster()
         .await
-        .rest_v00()
+        .new_rest_v00()
         .nodes_api()
         .get_nodes(None)
         .await
@@ -335,7 +338,7 @@ async fn get_nodes() {
 async fn get_node() {
     let node = cluster()
         .await
-        .rest_v00()
+        .new_rest_v00()
         .nodes_api()
         .get_node(cluster().await.node(0).as_str())
         .await
@@ -349,7 +352,7 @@ async fn get_node() {
 async fn get_replica_topology() {
     let replica_topo = cluster()
         .await
-        .rest_v00()
+        .new_rest_v00()
         .volumes_api()
         .get_volume(&Uuid::parse_str(VOLUME_UUID).unwrap())
         .await
@@ -408,6 +411,9 @@ where
     T: CreateRows,
     T: GetHeaderRow,
 {
+    // The stdout is shared by all tests, so only one of them can redirect it at a time.
+    static STDOUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _stdout = STDOUT.lock().unwrap_or_else(|error| error.into_inner());
     let mut buf = BufferRedirect::stdout().unwrap();
     print_table(&OutputFormat::None, obj);
     let mut actual_output = String::new();

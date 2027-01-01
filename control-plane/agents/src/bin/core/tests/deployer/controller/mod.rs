@@ -72,7 +72,7 @@ async fn bootstrap_registry() {
 #[tokio::test]
 async fn store_lease_lock() {
     // deploy etcd only...
-    let _cluster = ClusterBuilder::builder()
+    let cluster = ClusterBuilder::builder()
         .with_rest(false)
         .with_jaeger(false)
         .with_io_engines(0)
@@ -86,14 +86,14 @@ async fn store_lease_lock() {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let lease_ttl = std::time::Duration::from_secs(2);
     let _core_agent = Etcd::new_leased(
-        ["0.0.0.0:2379"],
+        [cluster.etcd_endpoint()],
         ControlPlaneService::CoreAgent.to_string(),
         lease_ttl,
     )
     .await
     .unwrap();
 
-    let mut store = Client::connect(["0.0.0.0:2379"], None)
+    let mut store = Client::connect([cluster.etcd_endpoint()], None)
         .await
         .expect("Failed to connect to etcd.");
 
@@ -103,7 +103,7 @@ async fn store_lease_lock() {
 
     tokio::time::sleep(lease_ttl).await;
 
-    let mut etcd = Etcd::new("0.0.0.0:2379").await.unwrap();
+    let mut etcd = Etcd::new(&cluster.etcd_endpoint()).await.unwrap();
     let svc = ControlPlaneService::CoreAgent;
     let (obj, _mod_rev): (StoreLeaseOwner, i64) = etcd
         .get_obj(&StoreLeaseOwnerKey::new(&svc))
@@ -117,7 +117,7 @@ async fn store_lease_lock() {
     );
 
     let _core_agent2 = Etcd::new_leased(
-        ["0.0.0.0:2379"],
+        [cluster.etcd_endpoint()],
         ControlPlaneService::CoreAgent.to_string(),
         lease_ttl,
     )
@@ -137,7 +137,7 @@ async fn core_agent_lease_lock() {
         .await
         .unwrap();
 
-    let mut store = Client::connect(["0.0.0.0:2379"], None)
+    let mut store = Client::connect([cluster.etcd_endpoint()], None)
         .await
         .expect("Failed to connect to etcd.");
 
@@ -147,7 +147,7 @@ async fn core_agent_lease_lock() {
 
     tokio::time::sleep(lease_ttl).await;
 
-    let mut etcd = Etcd::new("0.0.0.0:2379").await.unwrap();
+    let mut etcd = Etcd::new(&cluster.etcd_endpoint()).await.unwrap();
     let svc = ControlPlaneService::CoreAgent;
     let (obj, _mod_rev): (StoreLeaseOwner, i64) = etcd
         .get_obj(&StoreLeaseOwnerKey::new(&svc))
@@ -161,7 +161,7 @@ async fn core_agent_lease_lock() {
     );
 
     let _core_agent2 = Etcd::new_leased(
-        ["0.0.0.0:2379"],
+        [cluster.etcd_endpoint()],
         ControlPlaneService::CoreAgent.to_string(),
         lease_ttl,
     )
@@ -195,7 +195,7 @@ async fn core_agent_lease_lock() {
     tokio::time::sleep(lease_ttl_wait).await;
 
     let _core_agent2 = Etcd::new_leased(
-        ["0.0.0.0:2379"],
+        [cluster.etcd_endpoint()],
         ControlPlaneService::CoreAgent.to_string(),
         lease_ttl,
     )
@@ -233,7 +233,7 @@ async fn etcd_pagination() {
         .await
         .unwrap();
 
-    let mut etcd = Etcd::new("0.0.0.0:2379").await.unwrap();
+    let mut etcd = Etcd::new(&cluster.etcd_endpoint()).await.unwrap();
 
     let node_prefix = key_prefix_obj(StorableObjectType::NodeSpec, ApiVersion::V0);
     let volume_prefix = key_prefix_obj(StorableObjectType::VolumeSpec, ApiVersion::V0);

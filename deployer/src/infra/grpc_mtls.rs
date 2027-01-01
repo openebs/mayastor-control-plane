@@ -94,7 +94,7 @@ impl GrpcMtls {
                 continue;
             };
             let sans = vec![
-                name.clone(),
+                options.host(&name),
                 ip.to_string(),
                 "localhost".to_string(),
                 "127.0.0.1".to_string(),

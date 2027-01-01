@@ -353,6 +353,9 @@ pub trait ComponentAction {
 /// List of Control Plane Components to deploy.
 #[derive(Debug, Clone)]
 pub struct Components(Vec<Component>, StartOptions);
+
+/// Where the machine's uuid is, which is used as the nvme host id.
+pub(crate) const PRODUCT_UUID: &str = "/sys/class/dmi/id/product_uuid";
 impl BuilderConfigure for Components {
     fn configure(&self, cfg: Builder) -> Result<Builder, Error> {
         if self.1.build_all {
@@ -370,10 +373,11 @@ impl BuilderConfigure for Components {
         for component in &self.0 {
             cfg = component.configure(&self.1, cfg)?;
         }
+        let product_uuid = self.1.product_uuid()?;
         Ok(cfg.with_spec_map(|spec| {
             let spec = spec
                 .with_direct_bind("/etc/machine-id")
-                .with_direct_bind("/sys/class/dmi/id/product_uuid")
+                .with_bind(&product_uuid, PRODUCT_UUID)
                 .with_env("PLATFORM_TYPE", "deployer");
             let spec = if let Some(uid) = &self.1.cluster_uid {
                 spec.with_env("NOPLATFORM_UUID", uid)

@@ -23,7 +23,7 @@ use stor_port::{
         transport::{
             CreateReplica, CreateVolume, DestroyReplica, DestroyShutdownTargets, DestroyVolume,
             Filter, GetSpecs, Nexus, NodeStatus, PublishVolume, ReplicaId, RepublishVolume,
-            VolumeAccessMode, VolumeShareProtocol,
+            VolumeAccessMode, VolumeId, VolumeShareProtocol,
         },
     },
 };
@@ -871,13 +871,13 @@ async fn republished_nexus_io_engine_txn_fail() {
     let node_idx0 = cluster.node(0);
     let app_node_idx0 = cluster.csi_node(0);
     let node_idx1 = cluster.node(1);
-    let app_id = cluster.csi_node(0);
+    let csi_socket = cluster.csi_socket(0);
     let vol_cli = cluster.grpc_client().volume();
 
     let volume = vol_cli
         .create(
             &CreateVolume {
-                uuid: "1e3cf927-80c2-47a8-adf0-95c486bdd7b7".try_into().unwrap(),
+                uuid: VolumeId::new(),
                 size: 52428800,
                 replicas: 3,
                 ..Default::default()
@@ -938,7 +938,7 @@ async fn republished_nexus_io_engine_txn_fail() {
     println!("STEP: Republished volume to new node...");
 
     let csi_node_ip = cluster.composer().container_ip(&cluster.csi_container(0));
-    let socket_path_cp = std::path::PathBuf::from(format!("/var/tmp/csi-{app_id}.sock"));
+    let socket_path_cp = std::path::PathBuf::from(&csi_socket);
     let channel =
         tonic::transport::channel::Endpoint::try_from(format!("http://{csi_node_ip}:50051"))
             .expect("local endpoint should be valid")
@@ -1092,13 +1092,13 @@ async fn republished_nexus_core_agent_txn_fail() {
     let app_node_idx0 = cluster.csi_node(0);
     let node_idx1 = cluster.node(1);
     let csi_id = cluster.csi_container(0);
-    let app_id = cluster.csi_node(0);
+    let csi_socket = cluster.csi_socket(0);
     let vol_cli = cluster.grpc_client().volume();
 
     let volume = vol_cli
         .create(
             &CreateVolume {
-                uuid: "1e3cf927-80c2-47a8-adf0-95c486bdd7b7".try_into().unwrap(),
+                uuid: VolumeId::new(),
                 size: 52428800,
                 replicas: 3,
                 ..Default::default()
@@ -1193,7 +1193,7 @@ async fn republished_nexus_core_agent_txn_fail() {
 
         println!("STEP: Republished volume to new node...");
 
-        let socket_path_cp = std::path::PathBuf::from(format!("/var/tmp/csi-{app_id}.sock"));
+        let socket_path_cp = std::path::PathBuf::from(&csi_socket);
         let channel =
             tonic::transport::channel::Endpoint::try_from(format!("http://{csi_node_ip}:50051"))
                 .expect("local endpoint should be valid")

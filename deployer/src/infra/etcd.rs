@@ -49,10 +49,10 @@ impl ComponentAction for Etcd {
     async fn wait_on(
         &self,
         options: &StartOptions,
-        _cfg: &crate::ComposeTestNt,
+        cfg: &crate::ComposeTestNt,
     ) -> Result<(), Error> {
         if !options.no_etcd {
-            let _store = EtcdStore::new("[::]:2379")
+            let _store = EtcdStore::new(&format!("{}:2379", cfg.host_addr("etcd")))
                 .await
                 .expect("Failed to connect to etcd.");
         }
