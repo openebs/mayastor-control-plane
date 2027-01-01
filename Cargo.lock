@@ -1251,6 +1251,7 @@ dependencies = [
  "etcd-client",
  "grpc",
  "hyper-util",
+ "nvmeadm",
  "openapi",
  "opentelemetry",
  "opentelemetry-otlp",

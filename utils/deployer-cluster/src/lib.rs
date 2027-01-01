@@ -1858,10 +1858,19 @@ impl NvmeDisconnect {
 }
 impl Drop for NvmeDisconnect {
     fn drop(&mut self) {
-        // The test itself has probably disconnected already.
-        let _ = std::process::Command::new(env!("SUDO"))
-            .args(["nvme", "disconnect", "-n", &self.nqn])
+        // The test itself has usually disconnected already, in which case there's nothing to do.
+        // Otherwise this fails, unless we're root.
+        if nvmeadm::nvmf_discovery::disconnect(&self.nqn).is_ok() {
+            return;
+        }
+        // The sudo PATH may not have it, ex: if it's only in our nix shell.
+        let nvme = composer::Binary::which("nvme").unwrap_or_else(|_| "nvme".to_string());
+        let status = std::process::Command::new(env!("SUDO"))
+            .args([nvme.as_str(), "disconnect", "-n", &self.nqn])
             .status();
+        if !status.as_ref().is_ok_and(|status| status.success()) {
+            tracing::error!(nqn = self.nqn, ?status, "Failed to disconnect");
+        }
     }
 }
 
