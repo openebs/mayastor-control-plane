@@ -5,13 +5,17 @@ use composer::{Binary, ContainerSpec};
 use rpc::io_engine::{IoEngineApiVersion, RpcHandle};
 use std::net::{IpAddr, SocketAddr};
 use stor_port::types::v0::openapi::apis::Uuid;
-use utils::DEFAULT_GRPC_REGISTRATION_CLIENT_ADDR;
 
 #[async_trait]
 impl ComponentAction for IoEngine {
     fn configure(&self, options: &StartOptions, cfg: Builder) -> Result<Builder, Error> {
         let mut cfg = cfg;
         let host_tmp = crate::host_tmp()?;
+        // The host's tmp is shared by all clusters, so each slot has its own folder.
+        if let Some(slot) = options.slot_name() {
+            std::fs::create_dir_all(format!("{host_tmp}/{slot}"))?;
+        }
+        let core_registration = format!("http://{}:50051", options.host("core"));
         let mtls = GrpcMtls::from_options(options)?;
         for i in 0..options.io_engines + options.idle_io_engines {
             let io_engine_socket =
@@ -19,7 +23,7 @@ impl ComponentAction for IoEngine {
             let name = Self::name(i, options);
             let reg_name = Self::idle_name(i, options);
 
-            let ptpl_dir = format!("{}/{}", Self::ptpl().1, name);
+            let ptpl_dir = format!("{}/{}", Self::ptpl(options), name);
 
             let binary = match options.prev_io_engine() {
                 (_, Some(prev_bin)) if i < options.io_engines => Some(prev_bin.clone()),
@@ -41,7 +45,7 @@ impl ComponentAction for IoEngine {
             }
             .with_args(vec!["-N", &reg_name])
             .with_args(vec!["-g", &io_engine_socket])
-            .with_args(vec!["-R", DEFAULT_GRPC_REGISTRATION_CLIENT_ADDR])
+            .with_args(vec!["-R", &core_registration])
             .with_args(vec![
                 "--api-versions".to_string(),
                 IoEngineApiVersion::vec_to_str(options.io_engine_api_versions.clone()),
@@ -50,7 +54,10 @@ impl ComponentAction for IoEngine {
                 "POOL_IO_ERROR_THRESHOLD",
                 &options.pool.io_error_threshold.to_string(),
             )
-            .with_args(vec!["-r", format!("/host/tmp/{reg_name}.sock").as_str()])
+            .with_args(vec![
+                "-r",
+                format!("{}/{reg_name}.sock", Self::tmp(options)).as_str(),
+            ])
             .with_args(vec!["--ptpl-dir", &ptpl_dir])
             .with_env("MAYASTOR_NVMF_HOSTID", Uuid::new_v4().to_string().as_str())
             .with_env("NEXUS_NVMF_RESV_ENABLE", "1")
@@ -84,12 +91,15 @@ impl ComponentAction for IoEngine {
                 spec = spec.with_env("ENABLE_INTERRUPT_MODE", "true")
             }
 
+            let first_core = options.first_core();
             let core_list = match options.io_engine_isolate {
                 true => {
                     let cores = 1.max(options.io_engine_cores);
-                    let initial = i * cores;
+                    let initial = first_core + i * cores;
                     initial..initial + cores
                 }
+                // The default is core 0, so it only needs to be explicit on other slots.
+                false if first_core > 0 => first_core..first_core + 1.max(options.io_engine_cores),
                 false => 0..options.io_engine_cores,
             }
             .map(|c| c.to_string())
@@ -117,13 +127,13 @@ impl ComponentAction for IoEngine {
             }
 
             if !options.no_etcd && !options.io_engine_no_pstor {
-                let etcd = format!("etcd.{}:2379", options.cluster_label.name());
+                let etcd = format!("{}:2379", options.host("etcd"));
                 spec = spec.with_args(vec!["-p", &etcd]);
             }
 
             if options.eventing {
-                let nats_server_url = "nats://nats:4222";
-                spec = spec.with_args(vec!["--events-url", nats_server_url]);
+                let nats_server_url = format!("nats://{}:4222", options.host("nats"));
+                spec = spec.with_args(vec!["--events-url", &nats_server_url]);
             }
 
             cfg = cfg.add_container_spec(spec)
@@ -209,7 +219,7 @@ impl ComponentAction for IoEngine {
                     true => Binary::which("rm").unwrap(),
                     false => "rm".to_string(),
                 };
-                cfg.exec(&name, vec![rm.as_str(), "-rf", Self::ptpl().1])
+                cfg.exec(&name, vec![rm.as_str(), "-rf", &Self::ptpl(options)])
                     .await?;
             }
             super::CoreAgent::wait_node_online(cfg, options, &name).await?;
@@ -238,8 +248,15 @@ impl IoEngine {
             Self::name(i, options)
         )
     }
-    /// Get the persistent reservation base path for host and container.
-    pub fn ptpl() -> (&'static str, &'static str) {
-        ("/tmp/ptpl", "/host/tmp/ptpl")
+    /// The host's tmp folder for this cluster, as seen by the container.
+    fn tmp(options: &StartOptions) -> String {
+        match options.slot_name() {
+            None => "/host/tmp".to_string(),
+            Some(slot) => format!("/host/tmp/{slot}"),
+        }
+    }
+    /// Get the persistent reservation base path for the container.
+    fn ptpl(options: &StartOptions) -> String {
+        format!("{}/ptpl", Self::tmp(options))
     }
 }

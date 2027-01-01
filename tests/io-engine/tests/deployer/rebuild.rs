@@ -5,17 +5,79 @@ use openapi::{
     models,
     models::PublishVolumeBody,
 };
-use stor_port::types::v0::transport::{ChildState, Filter};
+use stor_port::types::v0::transport::{ChildState, Filter, GetRebuildRecord};
 
 use std::{collections::HashMap, time::Duration};
 use tokio::sync::oneshot::error::TryRecvError;
+
+/// The size of the volumes for the rebuilds to run concurrently, without taking too long.
+/// The rebuilds are started one by one, every ~0.3s, so they only overlap if each of them takes
+/// long enough, and how long that is depends on the disk where the pools are.
+/// Returns the size along with the speed of the disk, in MiB/s.
+fn concurrent_rebuilds_volume_size() -> (u64, u64) {
+    const MIB: u64 = 1024 * 1024;
+    /// How long a single rebuild should take, if it had the disk all to itself.
+    const REBUILD_SECS: f64 = 0.7;
+
+    let file = deployer_cluster::TmpDiskFile::new("rebuild-bench", 1024 * MIB);
+    let output = std::process::Command::new("fio")
+        .args(["--name=bench", "--rw=write", "--bs=64k", "--iodepth=64"])
+        .args(["--ioengine=libaio", "--direct=1", "--runtime=1"])
+        .args(["--output-format=terse", "--terse-version=3"])
+        .arg(format!("--filename={}", file.path()))
+        .output()
+        .expect("to run fio");
+    let output = String::from_utf8_lossy(&output.stdout);
+    // In the terse format v3, field 48 is the write bandwidth, in KiB/s.
+    let kib_secs = output
+        .lines()
+        .find(|line| line.starts_with("3;"))
+        .and_then(|line| line.split(';').nth(47)?.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("unexpected fio output: {}", output));
+
+    // Too large only makes the test slower, but too small and the rebuilds won't overlap.
+    let size = (kib_secs as f64 * 1024.0 * REBUILD_SECS) as u64;
+    let size = size.next_multiple_of(4 * MIB).clamp(256 * MIB, 1024 * MIB);
+    (size, kib_secs / 1024)
+}
+
+/// Check that the rebuilds were really concurrent: that most of them started whilst there were
+/// others running on both nodes, which is when the io-engines connect to each other.
+async fn check_rebuilds_overlap(cluster: &Cluster, vol_cli: &dyn Volumes) {
+    let mut rebuilds = vec![];
+    for volume in vol_cli.get_volumes(0, None, None).await.unwrap().entries {
+        let nexus = volume.state.target.expect("published");
+        let request = GetRebuildRecord::new(nexus.uuid.into());
+        let nexus_client = cluster.grpc_client().nexus();
+        let history = nexus_client
+            .get_rebuild_history(&request, None)
+            .await
+            .unwrap();
+        for record in history.records {
+            rebuilds.push((nexus.node.clone(), record.start_time, record.end_time));
+        }
+    }
+    let overlapping = rebuilds
+        .iter()
+        .filter(|(node, start, _)| {
+            let mut running = rebuilds.iter().filter(|(_, s, e)| s < start && start < e);
+            running.clone().any(|(n, ..)| n == node) && running.any(|(n, ..)| n != node)
+        })
+        .count();
+    tracing::info!("{overlapping} of {} rebuilds overlapped", rebuilds.len());
+    assert!(
+        overlapping >= rebuilds.len() / 2 && overlapping > 0,
+        "Only {overlapping} of {} rebuilds started with others running on both nodes",
+        rebuilds.len()
+    );
+}
 
 #[tokio::test]
 async fn concurrent_rebuilds() {
     let nr_volumes = 20u32;
     let io_engines = 2u32;
-    let gig = 1024 * 1024 * 1024u64;
-    let pool_size_bytes = (nr_volumes as u64) * (io_engines as u64 + 1) * gig;
+    let (volume_size, disk_speed) = concurrent_rebuilds_volume_size();
+    let pool_size_bytes = (nr_volumes as u64) * (io_engines as u64 + 1) * volume_size;
     let rebuild_loops = 1;
     let mut replica_count = 1;
 
@@ -31,6 +93,11 @@ async fn concurrent_rebuilds() {
         .build()
         .await
         .unwrap();
+    // There's no tracing until the cluster is built.
+    tracing::debug!(
+        "{disk_speed} MiB/s => {} MiB volumes",
+        volume_size / 1024 / 1024
+    );
 
     let cli = cluster.rest_v00();
     let vol_cli = cli.volumes_api();
@@ -38,14 +105,13 @@ async fn concurrent_rebuilds() {
     let mut volumes = vec![];
     for i in 0..nr_volumes {
         let i = i % io_engines;
-        #[allow(clippy::identity_op)]
         let volume = vol_cli
             .put_volume(
                 &Uuid::new_v4(),
                 models::CreateVolumeBody::new(
                     models::VolumePolicy::new(true),
                     replica_count,
-                    1 * gig,
+                    volume_size,
                     false,
                     false,
                 ),
@@ -104,6 +170,7 @@ async fn concurrent_rebuilds() {
 
         check_volumes(&cluster, vol_cli, &volumes).await;
     }
+    check_rebuilds_overlap(&cluster, vol_cli).await;
 
     async fn check_volumes(
         cluster: &Cluster,
@@ -364,6 +431,8 @@ async fn repeated_volume_rebuilds() {
     let cluster = ClusterBuilder::builder()
         .with_io_engines(4)
         .with_csi(false, true)
+        // disconnects all of the host's nvme devices
+        .with_exclusive()
         .with_pool(1, "malloc:///pool?size_mb=300")
         .with_pool(2, "malloc:///pool?size_mb=300")
         .with_pool(3, "malloc:///pool?size_mb=300")
@@ -599,6 +668,8 @@ async fn repeated_volume_double_rebuilds() {
     let cluster = ClusterBuilder::builder()
         .with_io_engines(2)
         .with_csi(false, true)
+        // disconnects all of the host's nvme devices
+        .with_exclusive()
         .with_tmpfs_pool(pool_size)
         .with_cache_period("1s")
         .with_reconcile_period(Duration::from_secs(3), Duration::from_secs(3))
@@ -780,6 +851,8 @@ async fn fault_rebuild_verify() {
     let cluster = ClusterBuilder::builder()
         .with_io_engines(2)
         .with_csi(false, true)
+        // disconnects all of the host's nvme devices
+        .with_exclusive()
         .with_tmpfs_pool(pool_size)
         .with_cache_period("100ms")
         .with_reconcile_period(Duration::from_secs(3), Duration::from_secs(3))
@@ -916,6 +989,8 @@ async fn destroy_rebuilding_nexus() {
     let cluster = ClusterBuilder::builder()
         .with_io_engines(2)
         .with_csi(false, true)
+        // disconnects all of the host's nvme devices
+        .with_exclusive()
         .with_tmpfs_pool(pool_size)
         .with_cache_period("100ms")
         .with_reconcile_period(Duration::from_secs(3), Duration::from_secs(3))

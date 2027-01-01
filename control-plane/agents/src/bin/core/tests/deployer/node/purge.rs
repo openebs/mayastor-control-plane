@@ -426,7 +426,7 @@ async fn purge_reconciler_resumes_interrupted(cluster: &Cluster) {
 
     // 4. Simulate crash after start_destroy_for_purge: write Purging state + Destroy op to etcd.
     //    The reconciler will cordon pools automatically when resuming.
-    let mut etcd = Etcd::new("0.0.0.0:2379")
+    let mut etcd = Etcd::new(&cluster.etcd_endpoint())
         .await
         .expect("Failed to connect to etcd");
     let (mut node_spec, _): (NodeSpec, i64) = etcd

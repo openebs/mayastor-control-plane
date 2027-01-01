@@ -1,20 +1,8 @@
 #![cfg(test)]
 
-use deployer_cluster::{Cluster, ClusterBuilder};
+use deployer_cluster::{Cluster, ClusterBuilder, NvmeDisconnect};
 use std::{collections::HashMap, time::Duration};
 use stor_port::types::v0::openapi::models;
-
-struct DeviceDisconnect(nvmeadm::NvmeTarget);
-impl Drop for DeviceDisconnect {
-    fn drop(&mut self) {
-        if self.0.disconnect().is_err() {
-            std::process::Command::new(env!("SUDO"))
-                .args(["nvme", "disconnect-all"])
-                .status()
-                .unwrap();
-        }
-    }
-}
 
 const VOLUME_UUID: &str = "ec4e66fd-3b33-4439-b504-d49aba53da26";
 const SNAPSHOT_UUID: &str = "b04206a4-314a-484e-814e-37c863d92dcc";
@@ -99,7 +87,7 @@ async fn blockdevice_mount(cluster: &Cluster, volume: &models::Volume) {
         .get("uri")
         .expect("Failed to get uri")
         .to_string();
-    let _nvme_io_subsys = DeviceDisconnect(nvmeadm::NvmeTarget::try_from(uri).unwrap());
+    let _nvme_io_subsys = NvmeDisconnect::new(&uri);
 
     let volume = volumes_api
         .get_volume(&VOLUME_UUID.parse().unwrap())
@@ -176,7 +164,7 @@ async fn unpublished_volume_snapshot(cluster: &Cluster, volume: &models::Volume)
         .get("uri")
         .expect("Failed to get uri")
         .to_string();
-    let _nvme_io_subsys = DeviceDisconnect(nvmeadm::NvmeTarget::try_from(uri).unwrap());
+    let _nvme_io_subsys = NvmeDisconnect::new(&uri);
 
     let volume = volumes_api
         .get_volume(&VOLUME_UUID.parse().unwrap())
@@ -256,7 +244,7 @@ async fn preflight_failure(cluster: &Cluster, volume: &models::Volume) {
         .get("uri")
         .expect("Failed to get uri")
         .to_string();
-    let _nvme_io_subsys = DeviceDisconnect(nvmeadm::NvmeTarget::try_from(uri).unwrap());
+    let _nvme_io_subsys = NvmeDisconnect::new(&uri);
 
     let volume = volumes_api
         .get_volume(&VOLUME_UUID.parse().unwrap())

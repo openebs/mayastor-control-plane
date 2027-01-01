@@ -15,6 +15,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CI: 1
+  RUST_TEST_THREADS: 2
 
 jobs:
   int-tests:
@@ -59,6 +60,16 @@ jobs:
           hide-cachix-token: true
           rust-cache: true
 
+      # This takes over a minute, so do it in the background whilst we build everything else.
+      # If the rwx test needs it before it's complete, then it waits for it. And if it fails, the
+      # test builds it again, and reports it. Without kvm, as on arm, the test is skipped.
+      - name: Start building the rwx VM
+        if: runner.arch == 'X64'
+        run: |
+          mkdir -p ci-report
+          nohup nix-shell --run "./deployer/misc/rwx-vm/build.sh" \
+            > ci-report/rwx-vm-nix-build-ahead.txt 2>&1 < /dev/null &
+
       - name: Build rust binaries
         run: nix-shell --run "cargo build --bins"
 
@@ -67,7 +78,7 @@ jobs:
 
       - name: Setup Test Pre-Requisites
         run: |
-          sudo ./utils/dependencies/scripts/prereq.sh --nvme-tcp --hugepages 2560
+          sudo ./utils/dependencies/scripts/prereq.sh --nvme-tcp --hugepages 6144
           # Check if nvme config is valid, otherwise apply it
           sudo ./utils/dependencies/scripts/nvme-conf.sh --check --apply --overwrite
           # On the arm runners we have:
@@ -80,6 +91,12 @@ jobs:
           nix-shell --run "deployer start --image-pull-policy always -w 100s && deployer stop"
           # includes both unit and integration tests
           nix-shell --run "./scripts/rust/test.sh"
+
+      - name: Report Test Times
+        if: always()
+        run: |
+          ./scripts/rust/test-times-summary.sh ci-report/cluster-test-times.txt \
+            "Deployer test times: ${{ matrix.runner }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup
         if: always()

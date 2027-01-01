@@ -131,6 +131,7 @@ async fn create_replica_sizes() {
 async fn create_replica_idempotent_different_sizes() {
     let cluster = ClusterBuilder::builder()
         .with_pools(1)
+        .with_expect_panic()
         // don't log whilst we have the allow_fail
         .compose_build(|c| c.with_logs(false))
         .await
@@ -203,6 +204,7 @@ async fn create_replica_idempotent_different_sizes() {
 async fn create_replica_idempotent_different_protocols() {
     let cluster = ClusterBuilder::builder()
         .with_pools(1)
+        .with_expect_panic()
         // don't log whilst we have the allow_fail
         .compose_build(|c| c.with_logs(false))
         .await

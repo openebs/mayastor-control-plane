@@ -1,12 +1,12 @@
 #![cfg(test)]
 
 use crate::deployer::volume::RECONCILE_TIMEOUT_SECS;
-use deployer_cluster::{Cluster, ClusterBuilder, FindVolumeRequest};
+use deployer_cluster::{Cluster, ClusterBuilder, FindVolumeRequest, NvmeDisconnect};
 use grpc::operations::volume::traits::VolumeOperations;
-use std::{collections::HashMap, convert::TryFrom, time::Duration};
+use std::{collections::HashMap, time::Duration};
 use stor_port::types::v0::{
     openapi::{models, models::PublishVolumeBody},
-    transport::{ChildState, Filter, VolumeStatus},
+    transport::{ChildState, Filter, VolumeId, VolumeStatus},
 };
 
 #[tokio::test]
@@ -82,18 +82,6 @@ async fn log_thin(cluster: &Cluster) {
             free,
             cap
         );
-    }
-}
-
-struct DeviceDisconnect(nvmeadm::NvmeTarget);
-impl Drop for DeviceDisconnect {
-    fn drop(&mut self) {
-        if self.0.disconnect().is_err() {
-            std::process::Command::new(env!("SUDO"))
-                .args(["nvme", "disconnect-all"])
-                .status()
-                .unwrap();
-        }
     }
 }
 
@@ -176,7 +164,7 @@ async fn common_enospc_builder(
     let volume_size = 80u64 * 1024 * 1024;
     let mut volume_1 = volumes_api
         .put_volume(
-            &"ec4e66fd-3b33-4439-b504-d49aba53da26".parse().unwrap(),
+            &VolumeId::new(),
             models::CreateVolumeBody::new(
                 models::VolumePolicy::new(true),
                 replicas,
@@ -203,11 +191,11 @@ async fn common_enospc_builder(
         .await
         .unwrap();
     let uri = volume_1.state.target.as_ref().unwrap().device_uri.as_str();
-    let _drop_target = DeviceDisconnect(nvmeadm::NvmeTarget::try_from(uri).unwrap());
+    let target_1 = NvmeDisconnect::new(uri);
 
     let mut volume_2 = volumes_api
         .put_volume(
-            &"ec4e66fd-3b33-4439-b504-d49aba53da27".parse().unwrap(),
+            &VolumeId::new(),
             models::CreateVolumeBody::new(
                 models::VolumePolicy::new(true),
                 replicas,
@@ -234,7 +222,7 @@ async fn common_enospc_builder(
         .await
         .unwrap();
     let uri = volume_2.state.target.as_ref().unwrap().device_uri.as_str();
-    let _drop_target2 = DeviceDisconnect(nvmeadm::NvmeTarget::try_from(uri).unwrap());
+    let target_2 = NvmeDisconnect::new(uri);
 
     let pools = pools_api.get_pools(None).await.unwrap();
     tracing::info!(?pools, "Here's the pools");
@@ -312,14 +300,16 @@ async fn common_enospc_builder(
     );
     let output = futures::future::join(dd_1, dd_2).await;
 
-    cluster
-        .composer()
-        .exec(
-            cluster.csi_container(0).as_str(),
-            vec!["nvme", "disconnect-all"],
-        )
-        .await
-        .unwrap();
+    for target in [&target_1, &target_2] {
+        cluster
+            .composer()
+            .exec(
+                cluster.csi_container(0).as_str(),
+                vec!["nvme", "disconnect", "-n", target.nqn()],
+            )
+            .await
+            .unwrap();
+    }
 
     tracing::info!("\n{:?}", output);
 

@@ -350,7 +350,7 @@ async fn purge_reconciler_resumes_interrupted(cluster: &Cluster) {
         .expect("Cordon should succeed");
 
     // 3. Simulate crash after step 8: write Purging state + Destroy op to etcd.
-    let mut etcd = Etcd::new("0.0.0.0:2379")
+    let mut etcd = Etcd::new(&cluster.etcd_endpoint())
         .await
         .expect("Failed to connect to etcd");
     let (mut pool_spec, _): (PoolSpec, i64) = etcd

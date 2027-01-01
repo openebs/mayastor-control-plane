@@ -42,7 +42,7 @@ async fn test_migrate(cluster: &Cluster) {
     let volume = volume_client
         .create(
             &CreateVolume {
-                uuid: VolumeId::try_from("ec4e66fd-3b33-4439-b504-d49aba53da26").unwrap(),
+                uuid: VolumeId::new(),
                 size: 5242880,
                 replicas: 2,
                 ..Default::default()

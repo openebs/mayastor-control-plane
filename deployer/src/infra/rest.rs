@@ -19,12 +19,13 @@ impl ComponentAction for Rest {
                 "--http"
             };
             let grpc_scheme = if options.no_grpc_tls { "http" } else { "https" };
-            let core_grpc = format!("{grpc_scheme}://core:50051/");
+            let core_grpc = format!("{grpc_scheme}://{}:50051/", options.host("core"));
+            let host = options.host("rest");
             let binary = Binary::from_dbg("rest")
                 .with_arg("--auto-tls")
-                .with_args(vec!["--https", "rest:8080"])
+                .with_args(vec!["--https", &format!("{host}:8080")])
                 .with_args(vec!["--core-grpc", &core_grpc])
-                .with_args(vec![http, "rest:8081"])
+                .with_args(vec![http, &format!("{host}:8081")])
                 .with_arg("--workers=1");
             let binary = if let Some(jwk) = &options.rest_jwk {
                 binary.with_arg("--jwk").with_arg(jwk)
@@ -54,19 +55,19 @@ impl ComponentAction for Rest {
             }
 
             if cfg.container_exists("jaeger") {
-                let jaeger_config = format!("jaeger.{}:4317", cfg.get_name());
+                let jaeger_config = format!("{}:4317", options.host("jaeger"));
                 binary = binary.with_args(vec!["--jaeger", &jaeger_config])
             };
 
             if cfg.container_exists("jsongrpc") {
-                let json_grpc = format!("{grpc_scheme}://jsongrpc:50052");
+                let json_grpc = format!("{grpc_scheme}://{}:50052", options.host("jsongrpc"));
                 binary = binary.with_args(vec!["--json-grpc", &json_grpc]);
             }
 
             if cfg.container_exists(crate::infra::agents::dr::CONTAINER) {
                 let dr_grpc = format!(
                     "{grpc_scheme}://{}:{}",
-                    crate::infra::agents::dr::CONTAINER,
+                    options.host(crate::infra::agents::dr::CONTAINER),
                     crate::infra::agents::dr::GRPC_PORT
                 );
                 binary = binary.with_args(vec!["--dr-grpc", &dr_grpc]);
@@ -92,13 +93,13 @@ impl ComponentAction for Rest {
     async fn wait_on(
         &self,
         options: &StartOptions,
-        _cfg: &crate::ComposeTestNt,
+        cfg: &crate::ComposeTestNt,
     ) -> Result<(), Error> {
         if options.no_rest {
             return Ok(());
         }
         Components::wait_url_timeouts(
-            "http://localhost:8081/v0/api/spec",
+            &format!("http://{}:8081/v0/api/spec", cfg.host_addr("rest")),
             Duration::from_secs(10),
             Duration::from_millis(150),
         )

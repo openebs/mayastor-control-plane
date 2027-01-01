@@ -300,7 +300,7 @@ async fn hotspare_replica_count_spread(cluster: &Cluster) {
     // by increasing the replica count from 1 to `replica_count` under the core agent
     cluster.composer().stop("core").await.unwrap();
 
-    let mut store = Etcd::new("0.0.0.0:2379")
+    let mut store = Etcd::new(&cluster.etcd_endpoint())
         .await
         .expect("Failed to connect to etcd.");
 
@@ -471,7 +471,7 @@ async fn hotspare_nexus_replica_count(cluster: &Cluster) {
         .with_max_retries(10)
         .with_req_timeout(Duration::from_millis(500))
         .with_timeout_backoff(Duration::from_millis(50));
-    let mut store = Etcd::new("0.0.0.0:2379")
+    let mut store = Etcd::new(&cluster.etcd_endpoint())
         .await
         .expect("Failed to connect to etcd.");
 
