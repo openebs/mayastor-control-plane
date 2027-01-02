@@ -122,9 +122,10 @@ pub(crate) struct CliArgs {
     #[clap(long)]
     no_min_timeouts: bool,
 
-    /// Set number of workers to start.
-    /// The value 0 means the number of available physical CPUs is used.
-    #[clap(long, short, default_value_t = num_cpus::get_physical())]
+    /// Set number of workers to start. By default, this is limited by CPU availability
+    /// (including CPU affinity and container quotas on Linux) and physical CPU count.
+    /// The value 0 explicitly uses the number of physical CPUs.
+    #[clap(long, short, default_value_t = num_cpus::get().min(num_cpus::get_physical()))]
     workers: usize,
 
     /// Set the max number of workers to start.
@@ -446,4 +447,52 @@ async fn main() -> anyhow::Result<()> {
     utils::tracing_telemetry::flush_traces();
 
     result.map_err(|e| e.into())
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::CliArgs;
+    use clap::Parser;
+
+    fn parse_args(args: &[&str]) -> CliArgs {
+        CliArgs::try_parse_from(
+            ["rest", "--auto-tls", "--jwk", "test-jwk.json"]
+                .iter()
+                .copied()
+                .chain(args.iter().copied()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn default_workers_respect_cpu_availability() {
+        let args = parse_args(&[]);
+        let expected = num_cpus::get().min(num_cpus::get_physical());
+        assert_eq!(args.workers, expected);
+        assert_eq!(args.workers(), expected.min(args.max_workers));
+    }
+
+    #[test]
+    fn explicitly_requested_workers_are_not_limited_by_cpu_availability() {
+        let args = parse_args(&["--workers", "7", "--max-workers", "8"]);
+        assert_eq!(args.workers(), 7);
+    }
+
+    #[test]
+    fn max_workers_still_caps_requested_workers() {
+        let args = parse_args(&["--workers", "7", "--max-workers", "2"]);
+        assert_eq!(args.workers(), 2);
+        let args = parse_args(&["--max-workers", "1"]);
+        assert_eq!(args.workers(), 1);
+    }
+
+    #[test]
+    fn zero_worker_values_keep_physical_cpu_semantics() {
+        let args = parse_args(&["--workers", "0", "--max-workers", "0"]);
+        assert_eq!(args.workers(), num_cpus::get_physical());
+        let args = parse_args(&["--workers", "0", "--max-workers", "2"]);
+        assert_eq!(args.workers(), num_cpus::get_physical().min(2));
+        let args = parse_args(&["--workers", "7", "--max-workers", "0"]);
+        assert_eq!(args.workers(), 7.min(num_cpus::get_physical()));
+    }
 }
